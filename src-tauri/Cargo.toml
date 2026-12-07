@@ -1,0 +1,59 @@
+[package]
+name = "dia4-overlay"
+version = "0.1.0"
+description = "Zero-intrusion Diablo IV Hellworm Farming Route & Spawn Overlay"
+authors = ["dia4-tools"]
+edition = "2021"
+
+[lib]
+name = "dia4_overlay_lib"
+crate-type = ["rlib"]
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+# Keep the matching and capture loops in this crate at the release default (-O3).
+# Optimize support libraries for size, except for the image operations used on live frames.
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.image]
+opt-level = 3
+
+[build-dependencies]
+tauri-winres = "0.3"
+flate2 = "1"
+serde_json = "1"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+wry = { version = "0.58.2", default-features = false }
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus",
+  "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_SystemServices",
+  "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.58", features = [
+  "Foundation",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_System_WinRT",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+] }

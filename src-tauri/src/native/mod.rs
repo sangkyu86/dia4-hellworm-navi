@@ -1,0 +1,415 @@
+mod canvas;
+mod data;
+mod instance;
+mod map;
+mod panel;
+mod panel_fallback;
+mod tray;
+
+use canvas::{Bounds, DrawingSystem};
+use data::{Atlas, Options};
+use dia4_overlay_lib::{
+    overlay,
+    worker::{self, AutoVisionEvent, WorkerShared},
+};
+use map::{Renderer, Scene};
+use panel::Panel;
+use std::{
+    io, mem,
+    ptr::{null, null_mut},
+    sync::{atomic::Ordering, Arc, Mutex},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+const EVENT_FRAME: u32 = WM_APP + 1;
+const EVENT_ACTION: u32 = WM_APP + 2;
+const EVENT_LAYOUT: u32 = WM_APP + 3;
+const MAP_CLASS: &str = "Dia4NativeMap";
+const MAP_TITLE: &str = "Diablo IV 경로";
+// tauri-winres embeds the application's icon group under this resource ID.
+const APP_ICON_ID: usize = 32512;
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+pub fn error(msg: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(msg).as_ptr(),
+            wide("Dia4 Hellworm Overlay").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn register(name: &str, handler: WNDPROC, background: HBRUSH) -> io::Result<()> {
+    unsafe {
+        let name = wide(name);
+        let mut class: WNDCLASSW = mem::zeroed();
+        class.hInstance = GetModuleHandleW(null());
+        class.lpfnWndProc = handler;
+        class.lpszClassName = name.as_ptr();
+        class.hbrBackground = background;
+        class.hIcon = LoadIconW(class.hInstance, APP_ICON_ID as _);
+        class.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        if RegisterClassW(&class) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+fn window(
+    class: &str,
+    title: &str,
+    style: u32,
+    ex: u32,
+    parent: HWND,
+    id: u16,
+) -> io::Result<HWND> {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            ex,
+            wide(class).as_ptr(),
+            wide(title).as_ptr(),
+            style,
+            0,
+            0,
+            1,
+            1,
+            parent,
+            id as usize as _,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(hwnd)
+        }
+    }
+}
+
+struct Interface {
+    atlas: Atlas,
+    opts: Options,
+    renderer: Renderer,
+    layer: HWND,
+    panel: Panel,
+    shared: Arc<WorkerShared>,
+    event: AutoVisionEvent,
+    selected: usize,
+    manual: Option<usize>,
+    preview_route: usize,
+    open: bool,
+    visible: bool,
+    settings_warning: bool,
+}
+impl Interface {
+    fn config(&self) {
+        if let Ok(mut c) = self.shared.config.lock() {
+            c.visible = self.visible;
+            c.manual_route_id = self.manual.map(|i| self.atlas.routes[i].id.clone());
+            c.preferred_route_id = Some(self.atlas.routes[self.selected].id.clone());
+        }
+        self.shared.republish.store(true, Ordering::Relaxed);
+        if let Some(t) = self.shared.thread.get() {
+            t.unpark();
+        }
+    }
+    fn pin(&self) -> Option<usize> {
+        self.manual.or_else(|| {
+            self.event
+                .pinned_route_id
+                .as_deref()
+                .and_then(|id| self.atlas.index(id))
+        })
+    }
+    fn frame(&mut self, e: AutoVisionEvent) {
+        if !self.visible {
+            return;
+        }
+        self.event = e;
+        let choice = self.pin().or_else(|| {
+            self.event
+                .world_map
+                .as_ref()
+                .and_then(|m| self.atlas.index(&m.route_id))
+        });
+        if let Some(i) = choice.filter(|&i| i != self.selected) {
+            self.selected = i;
+            self.config();
+        }
+    }
+    fn draw(&mut self) -> io::Result<()> {
+        let e = &self.event;
+        let win = &e.window;
+        let pin = self.pin();
+        let selected = if win.found {
+            self.selected
+        } else {
+            self.preview_route
+        };
+        let scene = Scene::from_event(
+            &self.atlas,
+            e,
+            selected,
+            pin,
+            &self.opts,
+            self.open,
+            self.visible,
+        );
+        self.renderer.update(self.layer, &self.atlas, scene)?;
+        let status = if e.world_map.is_some() && pin.is_none() && win.found {
+            "현재 위치의 순환로 확인 중"
+        } else {
+            &e.status
+        };
+        let mut text = pin
+            .map(|i| format!("{}  ·  ", self.atlas.routes[i].name))
+            .unwrap_or_default();
+        text.push_str(if self.settings_warning {
+            "설정을 이 세션에만 적용했습니다"
+        } else {
+            status
+        });
+        let area = Bounds {
+            x: win.x,
+            y: win.y,
+            w: win.width,
+            h: win.height,
+        };
+        let choice = if win.found {
+            self.manual.map(|i| i + 1).unwrap_or(0)
+        } else {
+            self.preview_route + 1
+        };
+        self.panel.update(
+            area,
+            self.visible && (self.open || (win.found && win.is_foreground)),
+            self.open,
+            !win.found || e.screen_state == "world_map",
+            &text,
+            choice,
+            &self.opts,
+        );
+        Ok(())
+    }
+    fn toggle_visible(&mut self) -> io::Result<()> {
+        self.visible = !self.visible;
+        self.event.world_map = None;
+        self.event.minimap = None;
+        self.config();
+        self.draw()
+    }
+    fn set_panel_open(&mut self, open: bool) -> io::Result<()> {
+        self.open = open;
+        if self.open && !self.visible {
+            self.visible = true;
+            self.config();
+        }
+        overlay::apply_overlay_flags(self.panel.hwnd as isize, !self.open, true)
+            .map_err(io::Error::other)?;
+        self.draw()?;
+        if self.open {
+            unsafe {
+                SetForegroundWindow(self.panel.hwnd);
+                self.panel.focus();
+            }
+        }
+        Ok(())
+    }
+    fn action(&mut self, id: u16, value: isize) -> io::Result<bool> {
+        let id = if id == panel::TRAY_MENU {
+            unsafe { tray::context_menu(self.panel.hwnd, value, self.visible) }
+        } else {
+            id
+        };
+        match id {
+            panel::READY => {
+                self.panel.ready();
+                self.draw()?;
+            }
+            panel::OPEN => self.set_panel_open(true)?,
+            panel::CLOSE if self.open => self.set_panel_open(false)?,
+            panel::HIDE => self.toggle_visible()?,
+            panel::ASK_EXIT => {
+                if !self.open || !self.visible {
+                    self.set_panel_open(true)?;
+                }
+                self.panel.ask_exit();
+                self.draw()?;
+            }
+            panel::EXIT if self.open && self.visible => return Ok(false),
+            panel::ROUTE
+                if self.open
+                    && self.visible
+                    && (!self.event.window.found || self.event.screen_state == "world_map")
+                    && (0..=self.atlas.routes.len() as isize).contains(&value) =>
+            {
+                let choice = (value as usize).checked_sub(1);
+                if self.event.window.found {
+                    self.manual = choice;
+                    if let Some(i) = choice {
+                        self.selected = i;
+                    }
+                    self.event.minimap = None;
+                    self.event.pinned_route_id = None;
+                    self.config();
+                } else {
+                    self.preview_route = choice.unwrap_or(0);
+                }
+                if choice.is_some() && self.opts.sanctuary {
+                    self.opts.sanctuary = false;
+                    self.settings_warning = self.opts.save().is_err();
+                }
+                self.draw()?;
+            }
+            panel::MODE
+                if self.open
+                    && self.visible
+                    && (0..=1).contains(&value)
+                    && (!self.event.window.found || self.event.screen_state == "world_map") =>
+            {
+                self.opts.sanctuary = value == 1;
+                self.settings_warning = self.opts.save().is_err();
+                self.draw()?;
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+}
+
+pub fn run() -> io::Result<()> {
+    let Some(_instance) = instance::acquire()? else {
+        return Ok(());
+    };
+    let _graphics = DrawingSystem::start()?;
+    let atlas = Atlas::load()?;
+    unsafe {
+        register(MAP_CLASS, Some(DefWindowProcW), null_mut())?;
+        register("Dia4NativePanel", Some(panel::proc), null_mut())?;
+        let layer = window(
+            MAP_CLASS,
+            MAP_TITLE,
+            WS_POPUP,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            null_mut(),
+            0,
+        )?;
+        overlay::apply_overlay_flags(layer as isize, true, true).map_err(io::Error::other)?;
+        let panel = Panel::new(layer, &atlas)?;
+        let hwnd = panel.hwnd;
+        let f8 = RegisterHotKey(hwnd, 8, MOD_NOREPEAT, VK_F8 as u32) != 0;
+        let f9 = RegisterHotKey(hwnd, 9, MOD_NOREPEAT, VK_F9 as u32) != 0;
+        overlay::apply_overlay_flags(hwnd as isize, f9, true).map_err(io::Error::other)?;
+        let shared = Arc::new(WorkerShared::default());
+        shared.overlay_hwnd.store(hwnd as isize, Ordering::Relaxed);
+        let event = AutoVisionEvent {
+            pinned_route_id: None,
+            window: overlay::find_diablo_window(Some(hwnd as isize)),
+            screen_state: "other".into(),
+            world_map: None,
+            minimap: None,
+            best_world_score: 0.,
+            best_minimap_score: 0.,
+            ocr_text: None,
+            ocr_route_hint: None,
+            searching: false,
+            status: "Diablo IV 창을 찾는 중".into(),
+        };
+        let mut ui = Interface {
+            atlas,
+            opts: Options::load(),
+            renderer: Renderer::default(),
+            layer,
+            panel,
+            shared: shared.clone(),
+            event,
+            selected: 0,
+            manual: None,
+            preview_route: 0,
+            open: !f9,
+            visible: true,
+            settings_warning: false,
+        };
+        ui.config();
+        ui.draw()?;
+        // Keep one pending snapshot. A modal dialog or a busy frame must not
+        // build a queue of obsolete positions for the minimap.
+        let latest = Arc::new(Mutex::new(None));
+        let out = latest.clone();
+        let target = hwnd as isize;
+        let cache = dia4_overlay_lib::data_dir().map(|p| p.join("minimap-landmarks-v2-a86e6a6250"));
+        let thread = worker::spawn(shared.clone(), cache, move |event| {
+            if let Ok(mut slot) = out.lock() {
+                let notify = slot.is_none();
+                *slot = Some(event);
+                if notify {
+                    PostMessageW(target as HWND, EVENT_FRAME, 0, 0);
+                }
+            }
+        })?;
+        let result = (|| -> io::Result<()> {
+            let mut msg: MSG = mem::zeroed();
+            loop {
+                // A native combo or confirmation dialog can consume our wake
+                // message in its own modal loop. Always drain before waiting.
+                let pending = latest.lock().unwrap().take();
+                if let Some(e) = pending {
+                    ui.frame(e);
+                    ui.draw()?;
+                }
+                match panel::next_message(&mut msg) {
+                    0 => break,
+                    -1 => return Err(io::Error::last_os_error()),
+                    _ => {}
+                }
+                match msg.message {
+                    EVENT_FRAME if msg.hwnd == hwnd => {}
+                    EVENT_ACTION if msg.hwnd == hwnd => {
+                        if !ui.action(msg.wParam as u16, msg.lParam)? {
+                            break;
+                        }
+                    }
+                    EVENT_LAYOUT if msg.hwnd == hwnd => ui.draw()?,
+                    WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == 9 => {
+                        ui.set_panel_open(!ui.open)?;
+                    }
+                    WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == 8 => {
+                        ui.toggle_visible()?;
+                    }
+                    WM_KEYDOWN if !f9 && msg.wParam == VK_F9 as usize => {
+                        ui.set_panel_open(!ui.open)?;
+                    }
+                    WM_KEYDOWN if !f8 && msg.wParam == VK_F8 as usize => {
+                        ui.toggle_visible()?;
+                    }
+
+                    _ => {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        shared.stopping.store(true, Ordering::Relaxed);
+        thread.thread().unpark();
+        let _ = thread.join();
+        if f8 {
+            UnregisterHotKey(hwnd, 8);
+        }
+        if f9 {
+            UnregisterHotKey(hwnd, 9);
+        }
+        drop(ui);
+        DestroyWindow(layer);
+        result
+    }
+}

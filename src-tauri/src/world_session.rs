@@ -1,0 +1,393 @@
+use crate::automatch::{self, WorldLock, WorldSearchResult, WORLD_ACCEPT, WORLD_MARGIN};
+use crate::vision::{crop_norm, NormRect};
+use image::RgbaImage;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, PartialEq)]
+struct MapView {
+    size: (u32, u32),
+    terrain: [u8; 40 * 24],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_tab_discards_a_late_result_and_cancels_the_job() {
+        let mut session = WorldSession::new();
+        let frame = RgbaImage::new(480, 320);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (reply, receive) = mpsc::channel();
+        session.pending = Some(Pending {
+            view: MapView::read(&frame),
+            cancel: cancel.clone(),
+            reply: receive,
+        });
+        session.leave(true);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(reply
+            .send(Reading {
+                frame,
+                terrain: None,
+                label: None
+            })
+            .is_err());
+        assert!(!session.searching());
+    }
+
+    #[test]
+    fn preference_reordering_keeps_a_pending_search_but_restriction_cancels_it() {
+        let frame = RgbaImage::new(480, 320);
+        let mut session = WorldSession::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_reply, receive) = mpsc::channel();
+        session.routes = vec![0, 1];
+        session.pending = Some(Pending {
+            view: MapView::read(&frame),
+            cancel: cancel.clone(),
+            reply: receive,
+        });
+        assert!(session.locate(&frame, &[1, 0]).is_none());
+        assert!(!cancel.load(Ordering::Relaxed));
+        session.locate(&frame, &[1]);
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_shared_region_is_not_a_unique_route_hint() {
+        assert_eq!(ocr_hint("나한투").len(), 2);
+        assert_eq!(
+            ocr_hint("쿠라스트 부두"),
+            [automatch::route_index("nahantu-kurast").unwrap()]
+        );
+    }
+}
+
+impl MapView {
+    fn read(frame: &RgbaImage) -> Self {
+        let (w, h) = frame.dimensions();
+        let terrain = std::array::from_fn(|i| {
+            let x = ((8 + 2 * (i % 40)) as u32 * w) / 96;
+            let y = ((7 + 2 * (i / 40)) as u32 * h) / 60;
+            let [r, g, b, _] = frame.get_pixel(x, y).0;
+            ((u16::from(r) + 2 * u16::from(g) + u16::from(b)) / 4) as u8
+        });
+        Self {
+            size: (w, h),
+            terrain,
+        }
+    }
+
+    // Isolated animated icons can change between the submitted and live
+    // captures. A compatible signature still requires a live terrain fit.
+    fn compatible(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self
+                .terrain
+                .iter()
+                .zip(&other.terrain)
+                .filter(|(a, b)| a.abs_diff(**b) > 8)
+                .take(25)
+                .count()
+                < 25
+    }
+}
+
+const WORLD_KEEP: f32 = 0.30;
+
+fn ocr_hint(text: &str) -> Vec<usize> {
+    let norm = crate::ocr::normalize(text);
+    let tpls = automatch::templates();
+    // Waypoint name is the most specific hint
+    let mut hits: Vec<usize> = tpls
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            let wp = crate::ocr::normalize(&t.waypoint.replace("순간이동진", ""));
+            wp.chars().count() >= 2 && norm.contains(&wp)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if hits.is_empty() {
+        hits = tpls
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                let reg = crate::ocr::normalize(&t.region);
+                !reg.is_empty() && norm.contains(&reg)
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+    hits
+}
+
+fn region_label(frame: &RgbaImage) -> RgbaImage {
+    let ratio = frame.height() as f32 / frame.width() as f32;
+    crop_norm(
+        frame,
+        &NormRect {
+            x: 0.5 - 0.371 * ratio,
+            y: 0.066,
+            width: 0.082 * ratio,
+            height: 0.069,
+        },
+    )
+}
+
+struct Reading {
+    frame: RgbaImage,
+    terrain: Option<WorldSearchResult>,
+    label: Option<(RgbaImage, Option<String>)>,
+}
+
+struct Request {
+    frame: RgbaImage,
+    routes: Vec<usize>,
+    cancel: Arc<AtomicBool>,
+    reply: mpsc::Sender<Reading>,
+}
+
+struct Pending {
+    view: MapView,
+    cancel: Arc<AtomicBool>,
+    reply: Receiver<Reading>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Confirmed {
+    pose: WorldLock,
+    view: MapView,
+    verified: Instant,
+    distinct: bool,
+}
+
+pub(super) struct WorldSession {
+    send: SyncSender<Request>,
+    pending: Option<Pending>,
+    current: Option<Confirmed>,
+    previous: Option<Confirmed>,
+    misses: u8,
+    rejected: Option<(MapView, Instant, RgbaImage)>,
+    routes: Vec<usize>,
+    pub score: f32,
+    pub text: Option<String>,
+    pub hint: Option<usize>,
+}
+
+impl WorldSession {
+    pub fn new() -> Self {
+        let (send, recv) = mpsc::sync_channel::<Request>(1);
+        let owner = std::thread::current();
+        std::thread::Builder::new()
+            .name("d4-tab-registration".into())
+            .spawn(move || {
+                let mut last_label = None;
+                while let Ok(job) = recv.recv() {
+                    let terrain = automatch::search_world_cancellable(
+                        &job.frame,
+                        &job.routes,
+                        0,
+                        &job.cancel,
+                    );
+                    if job.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let ambiguous = terrain.as_ref().is_some_and(|r| {
+                        r.best.score >= WORLD_ACCEPT && r.best.score - r.runner_up < WORLD_MARGIN
+                    });
+                    let label = ambiguous.then(|| {
+                        let image = region_label(&job.frame);
+                        if last_label
+                            .as_ref()
+                            .is_none_or(|(previous, _)| previous != &image)
+                        {
+                            let text = crate::ocr::recognize_korean(&image);
+                            last_label = Some((image.clone(), text));
+                        }
+                        (image, last_label.as_ref().and_then(|(_, t)| t.clone()))
+                    });
+                    if job
+                        .reply
+                        .send(Reading {
+                            frame: job.frame,
+                            terrain,
+                            label,
+                        })
+                        .is_ok()
+                    {
+                        owner.unpark();
+                    }
+                }
+            })
+            .expect("Tab map registration worker");
+        Self {
+            send,
+            pending: None,
+            current: None,
+            previous: None,
+            misses: 0,
+            rejected: None,
+            routes: Vec::new(),
+            score: 0.,
+            text: None,
+            hint: None,
+        }
+    }
+
+    pub fn leave(&mut self, gameplay: bool) {
+        self.pending = None;
+        if let Some(last) = self.current.take() {
+            self.previous =
+                (gameplay && self.misses == 0 && last.distinct && last.pose.score >= WORLD_ACCEPT)
+                    .then_some(last);
+        }
+        if !gameplay {
+            self.previous = None;
+        }
+        self.misses = 0;
+        self.rejected = None;
+        self.score = 0.;
+        self.text = None;
+        self.hint = None;
+    }
+
+    pub fn searching(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn locate(&mut self, frame: &RgbaImage, routes: &[usize]) -> Option<&WorldLock> {
+        if self.routes != routes {
+            // Pinning a recognized route puts it first on the next UI update.
+            // The pending comparison still covers exactly the same candidates.
+            if self.routes.len() != routes.len() || routes.iter().any(|r| !self.routes.contains(r))
+            {
+                self.leave(false);
+            }
+            self.routes = routes.to_vec();
+        }
+        let view = MapView::read(frame);
+        let track =
+            |p: &WorldLock| automatch::track_world(frame, p, if p.signed >= 0. { 1 } else { -1 });
+        if let Some(last) = self.current.as_mut() {
+            if self.misses == 0
+                && last.view == view
+                && last.verified.elapsed() < Duration::from_secs(1)
+            {
+                return self.current.as_ref().map(|l| &l.pose);
+            }
+            if let Some(pose) = track(&last.pose).filter(|p| p.score >= WORLD_KEEP) {
+                last.pose = pose;
+                last.view = view;
+                last.verified = Instant::now();
+                self.misses = 0;
+                return self.current.as_ref().map(|l| &l.pose);
+            }
+            self.misses += 1;
+            if self.misses < 3 {
+                return None;
+            }
+            self.current = None;
+            self.misses = 0;
+        }
+        if let Some(last) = self
+            .previous
+            .take()
+            .filter(|l| l.verified.elapsed() < Duration::from_secs(10) && l.view.compatible(&view))
+        {
+            if let Some(pose) = track(&last.pose).filter(|p| p.score >= WORLD_ACCEPT) {
+                self.current = Some(Confirmed {
+                    pose,
+                    view,
+                    verified: Instant::now(),
+                    distinct: true,
+                });
+                return self.current.as_ref().map(|l| &l.pose);
+            }
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| !p.view.compatible(&view))
+        {
+            self.pending = None;
+        }
+        if let Some(job) = &self.pending {
+            match job.reply.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => self.pending = None,
+                Ok(reading) => {
+                    self.pending = None;
+                    self.text = reading
+                        .label
+                        .filter(|(image, _)| *image == region_label(frame))
+                        .and_then(|(_, text)| text);
+                    self.hint = self.text.as_deref().and_then(|t| {
+                        let routes = ocr_hint(t);
+                        if let [one] = routes.as_slice() {
+                            Some(*one)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(r) = reading.terrain {
+                        self.score = r.best.score;
+                        let distinct = r.best.score - r.runner_up >= WORLD_MARGIN;
+                        if r.best.score >= WORLD_ACCEPT
+                            && (distinct || self.hint == Some(r.best.route_idx))
+                        {
+                            if let Some(pose) = track(&r.best).filter(|p| p.score >= WORLD_ACCEPT) {
+                                self.current = Some(Confirmed {
+                                    pose,
+                                    view,
+                                    verified: Instant::now(),
+                                    distinct,
+                                });
+                                return self.current.as_ref().map(|l| &l.pose);
+                            }
+                        }
+                    }
+                    self.rejected = Some((view, Instant::now(), reading.frame));
+                    return None;
+                }
+            }
+        }
+        if self.rejected.as_ref().is_some_and(|(old, time, capture)| {
+            old.compatible(&view) && (time.elapsed() < Duration::from_secs(3) || frame == capture)
+        }) {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (reply, recv) = mpsc::channel();
+        if self
+            .send
+            .try_send(Request {
+                frame: frame.clone(),
+                routes: routes.to_vec(),
+                cancel: cancel.clone(),
+                reply,
+            })
+            .is_ok()
+        {
+            self.rejected = None;
+            self.text = None;
+            self.hint = None;
+            self.score = 0.;
+            self.pending = Some(Pending {
+                view,
+                cancel,
+                reply: recv,
+            });
+        }
+        None
+    }
+}

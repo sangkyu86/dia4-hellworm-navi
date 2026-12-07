@@ -1,0 +1,379 @@
+use super::{
+    canvas::Bounds,
+    data::{Atlas, Options},
+    panel_fallback::{Menu, Page},
+    tray, window, EVENT_ACTION, EVENT_LAYOUT,
+};
+use raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
+use serde::Deserialize;
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    io::{self, Read},
+    num::NonZeroIsize,
+    ptr::null,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+};
+use wry::{WebContext, WebView, WebViewBuilder};
+
+pub const CLOSE: u16 = 101;
+pub const ROUTE: u16 = 102;
+pub const MODE: u16 = 103;
+pub const ASK_EXIT: u16 = 105;
+pub const EXIT: u16 = 106;
+pub const READY: u16 = 107;
+pub const HIDE: u16 = 108;
+pub const OPEN: u16 = 109;
+pub const TRAY_MENU: u16 = 110;
+
+thread_local! {
+    static DEFERRED: RefCell<VecDeque<MSG>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub(super) unsafe fn next_message(msg: &mut MSG) -> i32 {
+    if let Some(pending) = DEFERRED.with_borrow_mut(|queue| queue.pop_front()) {
+        *msg = pending;
+        1
+    } else {
+        GetMessageW(msg, std::ptr::null_mut(), 0, 0)
+    }
+}
+
+pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let menu = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Menu>;
+    match msg {
+        // The main loop normally consumes these before DispatchMessageW. A native
+        // menu or WebView startup can dispatch them here from a nested loop.
+        EVENT_ACTION | EVENT_LAYOUT | WM_HOTKEY if msg != WM_HOTKEY || matches!(wp, 8 | 9) => {
+            DEFERRED.with_borrow_mut(|queue| {
+                queue.push_back(MSG {
+                    hwnd,
+                    message: msg,
+                    wParam: wp,
+                    lParam: lp,
+                    ..std::mem::zeroed()
+                })
+            });
+            0
+        }
+        WM_CREATE => {
+            tray::add(hwnd);
+            0
+        }
+        WM_TIMER if wp == tray::RETRY_TIMER => {
+            tray::add(hwnd);
+            0
+        }
+        id if id >= 0xc000 && id == tray::taskbar_created() => {
+            tray::add(hwnd);
+            0
+        }
+        tray::CALLBACK => {
+            if let Some(id) = tray::action(lp) {
+                PostMessageW(hwnd, EVENT_ACTION, id as usize, wp as isize);
+            }
+            0
+        }
+        WM_DESTROY => {
+            tray::remove(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut paint = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut paint);
+            if let Some(menu) = menu.as_ref().and_then(|m| m.try_borrow().ok()) {
+                menu.paint(dc);
+            }
+            EndPaint(hwnd, &paint);
+            0
+        }
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            if let Some(mut menu) = menu.as_ref().and_then(|m| m.try_borrow_mut().ok()) {
+                menu.input(hwnd, msg, wp, lp);
+            }
+            0
+        }
+        WM_CLOSE => {
+            PostMessageW(hwnd, EVENT_ACTION, ASK_EXIT as usize, 0);
+            0
+        }
+        WM_DPICHANGED => {
+            PostMessageW(hwnd, EVENT_LAYOUT, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// The host outlives its WebView. Drop the child before destroying the HWND.
+struct Host(NonZeroIsize);
+impl HasWindowHandle for Host {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        Ok(unsafe { WindowHandle::borrow_raw(Win32WindowHandle::new(self.0).into()) })
+    }
+}
+
+fn create_web(hwnd: HWND) -> Option<WebView> {
+    let mut html = String::new();
+    flate2::read::GzDecoder::new(&include_bytes!("../../resources/settings.html.gz")[..])
+        .read_to_string(&mut html)
+        .ok()?;
+    let host = Host(NonZeroIsize::new(hwnd as isize)?);
+    let mut context = WebContext::new(Some(dia4_overlay_lib::data_dir()?.join("settings-webview")));
+    let initial_document = std::cell::Cell::new(true);
+    WebViewBuilder::new_with_web_context(&mut context)
+        .with_html(html)
+        .with_visible(false)
+        .with_focused(false)
+        .with_background_color((2, 6, 23, 255))
+        .with_devtools(false)
+        .with_navigation_handler(move |url| {
+            url == "about:blank" || (url.starts_with("data:text/html") && initial_document.replace(false))
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_ipc_handler(move |req| {
+            #[derive(Deserialize)]
+            struct Message {
+                action: String,
+                value: Option<String>,
+            }
+            let Ok(m) = serde_json::from_str::<Message>(req.body()) else {
+                return;
+            };
+            let (id, value) = match (m.action.as_str(), m.value.as_deref()) {
+                ("ready", _) => (READY, 0),
+                ("exit", _) => (EXIT, 0),
+                ("close", _) => (CLOSE, 0),
+                ("hide", _) => (HIDE, 0),
+                ("route", Some("")) => (ROUTE, 0),
+                ("route", Some(v)) => match v.parse::<u16>() {
+                    Ok(i) => (ROUTE, i),
+                    Err(_) => return,
+                },
+                ("mode", Some("0")) => (MODE, 0),
+                ("mode", Some("1")) => (MODE, 1),
+                _ => return,
+            };
+            unsafe {
+                PostMessageW(hwnd, EVENT_ACTION, id as usize, value as isize);
+            }
+        })
+        .build_as_child(&host)
+        .ok()
+}
+
+pub struct Panel {
+    pub hwnd: HWND,
+    menu: Box<RefCell<Menu>>,
+    web: Option<WebView>,
+    tried: bool,
+    ready: bool,
+    web_visible: bool,
+    bounds: Option<Bounds>,
+    shown: bool,
+    epoch: u32,
+    confirm: u32,
+    dirty: bool,
+}
+impl Panel {
+    pub fn new(owner: HWND, atlas: &Atlas) -> io::Result<Self> {
+        let menu = Box::new(RefCell::new(Menu::new(
+            std::iter::once("현재 지역 자동 선택".into())
+                .chain(atlas.routes.iter().map(|r| r.name.clone()))
+                .collect(),
+        )));
+        unsafe {
+            let hwnd = window(
+                "Dia4NativePanel",
+                "Diablo IV Hellworm Overlay",
+                WS_POPUP | WS_CLIPCHILDREN,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW,
+                owner,
+                0,
+            )?;
+            SetLayeredWindowAttributes(hwnd, 0, 248, LWA_ALPHA);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, menu.as_ref() as *const _ as isize);
+            Ok(Self {
+                hwnd,
+                menu,
+                web: None,
+                tried: false,
+                ready: false,
+                web_visible: false,
+                bounds: None,
+                shown: false,
+                epoch: 0,
+                confirm: 0,
+                dirty: true,
+            })
+        }
+    }
+    pub fn ready(&mut self) {
+        self.ready = true;
+        self.dirty = true;
+    }
+    pub fn ask_exit(&mut self) {
+        self.menu.borrow_mut().select_page(Page::Confirm);
+        self.confirm = self.confirm.wrapping_add(1);
+        self.dirty = true;
+    }
+    pub fn focus(&self) {
+        if self.web_visible {
+            if let Some(web) = &self.web {
+                let _ = web.focus();
+            }
+        } else {
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
+            }
+        }
+    }
+    pub fn update(
+        &mut self,
+        area: Bounds,
+        shown: bool,
+        open: bool,
+        pickers: bool,
+        status: &str,
+        choice: usize,
+        opt: &Options,
+    ) {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        {
+            let mut m = self.menu.borrow_mut();
+            if open != m.open
+                || !shown
+                || (m.pickers && !pickers && matches!(m.page, Page::Routes | Page::Modes))
+            {
+                m.select_page(Page::Settings);
+            }
+            self.dirty |= m.open != open
+                || m.pickers != pickers
+                || m.status != status
+                || m.choice != choice
+                || m.overview != opt.sanctuary
+                || m.dpi != dpi
+                || shown != self.shown;
+            if m.status != status {
+                status.clone_into(&mut m.status);
+            }
+            m.open = open;
+            m.pickers = pickers;
+            m.choice = choice;
+            m.overview = opt.sanctuary;
+            m.dpi = dpi;
+        }
+        if shown && open && !self.tried {
+            self.tried = true;
+            self.web = create_web(self.hwnd);
+        }
+        let show_web = shown && open && self.ready && self.web.is_some();
+        if !show_web && self.web_visible {
+            if let Some(web) = &self.web {
+                let _ = web.set_visible(false);
+            }
+            self.epoch = self.epoch.wrapping_add(1);
+            self.confirm = 0;
+            self.web_visible = false;
+        }
+        if !shown {
+            if self.shown {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            self.shown = false;
+            return;
+        }
+        let (w, h) = if show_web {
+            (560, if pickers { 140 } else { 108 })
+        } else {
+            self.menu.borrow().size()
+        };
+        let px = |v: i32| (v * dpi as i32 + 48) / 96;
+        let b = Bounds {
+            x: area.x + (area.w - px(w)) / 2,
+            y: area.y + px(8),
+            w: px(w),
+            h: px(h),
+        };
+        if self.bounds != Some(b) || (show_web && !self.web_visible) {
+            self.bounds = Some(b);
+            unsafe {
+                SetWindowPos(self.hwnd, HWND_TOPMOST, b.x, b.y, b.w, b.h, SWP_NOACTIVATE);
+            }
+            if let Some(web) = &self.web {
+                let _ = web.set_bounds(wry::Rect {
+                    position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+                    size: wry::dpi::PhysicalSize::new(b.w as u32, b.h as u32).into(),
+                });
+            }
+            self.dirty = true;
+        }
+        if self.dirty {
+            if let Some(web) = self.web.as_ref().filter(|_| show_web) {
+                let m = self.menu.borrow();
+                let routes: Vec<_> = m
+                    .names
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .map(|(i, name)| serde_json::json!({"value": i.to_string(), "name": name}))
+                    .collect();
+                let state = serde_json::json!({"status":status, "routeName":"", "isLocked":false,
+                    "pickers":pickers, "routes":routes, "choice": if choice == 0 { String::new() } else { choice.to_string() },
+                    "overview":opt.sanctuary, "confirmRequest":self.confirm, "epoch":self.epoch});
+                let _ = web.evaluate_script(&format!("window.updateToolbar({state})"));
+            }
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+            self.dirty = false;
+        }
+        if !self.shown {
+            unsafe {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.shown = true;
+        if show_web && !self.web_visible {
+            if let Some(web) = &self.web {
+                let _ = web.set_visible(true);
+                let _ = web.focus();
+            }
+            self.web_visible = true;
+        }
+    }
+}
+impl Drop for Panel {
+    fn drop(&mut self) {
+        self.web.take();
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_menu_dispatch_preserves_panel_readiness_and_hotkeys_in_order() {
+        let hwnd = std::ptr::null_mut();
+        unsafe {
+            proc(hwnd, EVENT_ACTION, READY as usize, 0);
+            proc(hwnd, WM_HOTKEY, 8, 0);
+        }
+        DEFERRED.with_borrow_mut(|queue| {
+            let messages: Vec<_> = queue.drain(..).map(|msg| (msg.message, msg.wParam)).collect();
+            assert_eq!(messages, [(EVENT_ACTION, READY as usize), (WM_HOTKEY, 8)]);
+        });
+    }
+}

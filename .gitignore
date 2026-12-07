@@ -1,0 +1,15 @@
+/src-tauri/target/
+/target/
+/release/
+/dist/
+/node_modules/
+.pnpm-store/
+__pycache__/
+*.py[cod]
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+*.log
+/Thumbs.db
+/Desktop.ini

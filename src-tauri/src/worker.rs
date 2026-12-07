@@ -1,0 +1,511 @@
+//! Background auto-vision worker.
+//!
+//! Track moving terrain at 60 Hz and probe screen transitions on a separate cadence.
+
+use crate::automatch::{self, session::{routes_at, Corrections, Session}, MiniSource, WORLD_ACCEPT};
+use crate::overlay::{find_diablo_window, primary_screen_rect, WindowRectInfo};
+use crate::vision::{capture_screen_roi, classify_from_image, minimap_rect_from_frame, NormRect};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use std::{path::PathBuf, sync::Arc};
+
+#[path = "world_session.rs"]
+mod world_session;
+const MINIMAP_TICK: Duration = Duration::from_micros(16_667);
+const HUD_RECHECK: Duration = Duration::from_millis(150);
+
+fn default_visible() -> bool { true }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoConfig {
+    pub enabled: bool,
+    #[serde(default = "default_visible")]
+    pub visible: bool,
+    pub attach_to_diablo: bool,
+    /// Route the user picked. If `auto_switch_route` is false, only this route is matched.
+    pub preferred_route_id: Option<String>,
+    #[serde(alias = "pinnedRouteId")]
+    pub manual_route_id: Option<String>,
+    pub auto_switch_route: bool,
+    /// Optional user override of the minimap rect (normalized client coords)
+    pub minimap_rect: Option<NormRect>,
+}
+
+impl Default for AutoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            visible: true,
+            attach_to_diablo: true,
+            preferred_route_id: None,
+            manual_route_id: None,
+            auto_switch_route: true,
+            minimap_rect: None,
+        }
+    }
+}
+
+pub struct WorkerShared {
+    pub stopping: AtomicBool,
+    pub config: Mutex<AutoConfig>,
+    pub route_changed: AtomicBool,
+    pub overlay_hwnd: AtomicIsize,
+    pub thread: std::sync::OnceLock<std::thread::Thread>,
+    pub republish: AtomicBool,
+}
+
+impl Default for WorkerShared {
+    fn default() -> Self {
+        Self {
+            stopping: AtomicBool::new(false),
+            config: Mutex::new(AutoConfig::default()),
+            route_changed: AtomicBool::new(false),
+            overlay_hwnd: AtomicIsize::new(0),
+            thread: Default::default(),
+            republish: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoWorldMatch {
+    pub player_on_map: Option<(f32,f32)>,
+    pub route_id: String,
+    pub rect: NormRect,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoMiniMatch {
+    pub route_id: String,
+    pub confidence: f32,
+    pub player_x: f32,
+    pub player_y: f32,
+    pub minimap_rect: NormRect,
+    pub view_span_x: f32,
+    pub view_span_y: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoVisionEvent {
+    pub pinned_route_id: Option<String>,
+    pub window: WindowRectInfo,
+    pub screen_state: String,
+    pub world_map: Option<AutoWorldMatch>,
+    pub minimap: Option<AutoMiniMatch>,
+    pub best_world_score: f32,
+    pub best_minimap_score: f32,
+    pub ocr_text: Option<String>,
+    pub ocr_route_hint: Option<String>,
+    pub searching: bool,
+    pub status: String,
+}
+
+impl AutoMiniMatch {
+    fn geometry(&self) -> (&str, NormRect, f32, f32, f32, f32) {
+        (&self.route_id,self.minimap_rect,self.player_x,self.player_y,self.view_span_x,self.view_span_y)
+    }
+}
+
+impl AutoVisionEvent {
+    fn same_display(&self, other: &Self) -> bool {
+        self.window == other.window && self.screen_state == other.screen_state
+            && self.pinned_route_id == other.pinned_route_id && self.status == other.status
+            && self.world_map == other.world_map
+            && self.minimap.as_ref().map(AutoMiniMatch::geometry) == other.minimap.as_ref().map(AutoMiniMatch::geometry)
+    }
+
+    fn publish(&self, send: &impl Fn(Self), last: &mut Option<Self>) {
+        if last.as_ref().is_none_or(|prev| !self.same_display(prev)) {
+            send(self.clone());
+            *last = Some(self.clone());
+        }
+    }
+}
+
+// The dungeon layer list survives neither closing Tab nor loading the HUD.
+// Keep its last confirmed meaning until a later outdoor map is verified.
+#[derive(Default)]
+struct DungeonMap {
+    hidden: bool,
+    seen_this_opening: bool,
+    clear_reads: u8,
+}
+
+impl DungeonMap {
+    fn leave_map(&mut self) {
+        self.seen_this_opening = false;
+        self.clear_reads = 0;
+    }
+
+    fn observe_layers(&mut self, marker: Option<bool>) {
+        match marker {
+            Some(true) => {
+                self.hidden = true;
+                self.seen_this_opening = true;
+                self.clear_reads = 0;
+            }
+            Some(false) => self.clear_reads = self.clear_reads.saturating_add(1),
+            None => self.clear_reads = 0,
+        }
+    }
+
+    fn confirm_outdoor_terrain(&mut self) {
+        if !self.seen_this_opening && self.clear_reads >= 2 {
+            self.hidden = false;
+        }
+    }
+}
+
+fn candidate_routes(cfg: &AutoConfig) -> Vec<usize> {
+    let preferred = cfg.preferred_route_id.as_deref().and_then(automatch::route_index);
+    let mut routes: Vec<_> = preferred.into_iter().collect();
+    if cfg.auto_switch_route {
+        routes.extend(automatch::templates().iter().enumerate().filter_map(|(i,t)|
+            (Some(i) != preferred && t.id != automatch::OVERVIEW_ID).then_some(i)));
+    }
+    if let Some(i) = automatch::route_index(automatch::OVERVIEW_ID) {
+        if !routes.contains(&i) { routes.push(i); }
+    }
+    routes
+}
+pub fn spawn(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisionEvent) + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("d4-auto-vision".into())
+        .spawn(move || run(shared, cache, send))
+}
+
+fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisionEvent)) {
+    let _ = shared.thread.set(std::thread::current());
+    let long_ago = Instant::now() - Duration::from_secs(60);
+    let mut world = world_session::WorldSession::new();
+    // Warm up template parsing off the UI thread
+    let _ = automatch::templates();
+
+    let corrections = Corrections::new(cache);
+    let mut mini: Option<Session> = None;
+    let mut automatic = None;
+    let mut candidates = Vec::new();
+    let mut map_open = false;
+    let mut dungeon = DungeonMap::default();
+    let mut last_layers = long_ago;
+    let mut tab_player = None;
+    let mut last_marker_scan = long_ago;
+    let mut tracker_roi = None;
+    let mut tracked_rect: Option<NormRect> = None;
+    let mut last_full_capture = long_ago;
+    let mut last_probe = long_ago;
+    let mut last_event = None;
+    let mut last_pin = None;
+    let mut last_client = None;
+    let mut last_override = None;
+    let mut was_active = false;
+    while !shared.stopping.load(Ordering::Relaxed) {
+        let tick_start = Instant::now();
+        let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let overlay_hwnd = shared.overlay_hwnd.load(Ordering::Relaxed);
+        let route_changed = shared.route_changed.swap(false, Ordering::Relaxed);
+        if shared.republish.swap(false, Ordering::Relaxed) || route_changed { last_event = None; }
+
+        let win = if cfg.attach_to_diablo {
+            find_diablo_window(if overlay_hwnd != 0 { Some(overlay_hwnd) } else { None })
+        } else {
+            primary_screen_rect()
+        };
+
+        let active = cfg.enabled && (!cfg.attach_to_diablo || (win.found && win.is_foreground));
+        let client = (win.x, win.y, win.width, win.height, cfg.attach_to_diablo);
+        let layout_changed = last_client != Some(client);
+        let pin = cfg.manual_route_id.as_deref().and_then(automatch::route_index);
+        if pin != last_pin || layout_changed || active != was_active || route_changed || cfg.minimap_rect != last_override {
+            mini = None;
+            tracked_rect = None;
+            last_pin = pin;
+            last_override = cfg.minimap_rect;
+        }
+        if layout_changed || active != was_active || route_changed {
+            tab_player = None;
+            candidates.clear();
+            map_open = false;
+            last_marker_scan = long_ago;
+            world.leave(false);
+            dungeon.leave_map();
+            last_layers = long_ago;
+        }
+        // On ultrawide clients also remeasure letterboxing periodically.
+        let mut fast_rect = tracked_rect.take().filter(|_| i64::from(win.width) <= 2*i64::from(win.height)
+            || last_full_capture.elapsed() < Duration::from_secs(2));
+        let probe_due = last_probe.elapsed() >= HUD_RECHECK;
+        let mut ev = AutoVisionEvent {
+            pinned_route_id: pin.or(automatic).map(|i: usize| automatch::templates()[i].id.clone()),
+            window: win.clone(),
+            screen_state: "other".into(),
+            world_map: None,
+            minimap: None,
+            best_world_score: 0.0,
+            best_minimap_score: 0.0,
+            ocr_text: None,
+            ocr_route_hint: None,
+            searching: false,
+            status: String::new(),
+        };
+
+        last_client = Some(client);
+        was_active = active;
+        if !active {
+            ev.status = if !cfg.enabled {
+                "자동 계산 꺼짐".into()
+            } else if !win.found {
+                "Diablo IV 창을 찾는 중".into()
+            } else {
+                "Diablo IV가 활성 창이 아님".into()
+            };
+            if cfg.visible { ev.publish(&send,&mut last_event); }
+            std::thread::park_timeout(Duration::from_millis(500));
+            continue;
+        }
+
+        // Probe Tab and loading transitions without an entire client readback.
+        let capture = (|| {
+            let (w,h) = (win.width as u32,win.height as u32);
+            if let Some(rect) = fast_rect {
+                if !probe_due {
+                    let (x,y,s) = crate::vision::center_square(crate::vision::pixel_rect(w,h,&rect));
+                    return capture_screen_roi(win.x+x as i32,win.y+y as i32,s as i32,s as i32);
+                }
+                let probe = crate::vision::HudProbe::new(w,h,&rect);
+                let (x,y,pw,ph) = probe.bounds;
+                let img = capture_screen_roi(win.x+x as i32,win.y+y as i32,pw as i32,ph as i32)?;
+                last_probe = tick_start;
+                if let Some(patch) = probe.gameplay_patch(&img) { return Ok(patch); }
+                fast_rect = None;
+            }
+            last_probe = tick_start;
+            last_full_capture = tick_start;
+            capture_screen_roi(win.x,win.y,win.width,win.height)
+        })();
+        let frame = match capture {
+            Ok(f) => f,
+            Err(e) => {
+                mini = None;
+                tab_player = None;
+                candidates.clear();
+                map_open = false;
+                world.leave(false);
+                dungeon.leave_map();
+                last_layers = long_ago;
+                ev.status = format!("화면 캡처 실패: {e}");
+                if cfg.visible { ev.publish(&send,&mut last_event); }
+                std::thread::park_timeout(Duration::from_millis(500));
+                continue;
+            }
+        };
+        let screen_aspect = win.width.max(1) as f32 / win.height.max(1) as f32;
+        let state = if fast_rect.is_some() { "in_game".into() } else { classify_from_image(&frame) };
+        ev.screen_state = state.clone();
+        if state == "in_game" && cfg.attach_to_diablo {
+            tracked_rect = Some(fast_rect.or(cfg.minimap_rect).unwrap_or_else(|| minimap_rect_from_frame(&frame)));
+        }
+        if state == "world_map" && !map_open {
+            candidates.clear();
+            automatic = None;
+            tab_player = None;
+        }
+        map_open = state == "world_map";
+        if state == "other" { candidates.clear(); automatic = None; }
+
+        if state == "world_map" {
+            // In the Korean dungeon map, the left floor selector lists
+            // "세계 지도" above the dungeon floors. Its width scales with HUD height.
+            let interval = if dungeon.hidden && !dungeon.seen_this_opening { 350 } else { 1500 };
+            if !dungeon.seen_this_opening && last_layers.elapsed() >= Duration::from_millis(interval) {
+                dungeon.observe_layers(crate::vision::dungeon_layers(&frame));
+                last_layers = Instant::now();
+            }
+        } else {
+            dungeon.leave_map();
+            last_layers = long_ago;
+        }
+
+        if state == "world_map" && dungeon.seen_this_opening {
+            mini = None;
+            automatic = None;
+            candidates.clear();
+            tab_player = None;
+            world.leave(false);
+            ev.status = "던전 · 미니맵 경로 숨김".into();
+        } else if state == "world_map" {
+            mini = None;
+            let lock = world.locate(&frame, &candidate_routes(&cfg)).cloned();
+            ev.best_world_score = world.score;
+            ev.searching = world.searching();
+            ev.ocr_text = world.text.clone();
+            ev.ocr_route_hint = world.hint.map(|i| automatch::templates()[i].id.clone());
+            if let Some(l) = lock {
+                ev.screen_state = "world_map".into();
+                dungeon.confirm_outdoor_terrain();
+                let (x, y, w, h) = l.rect(screen_aspect);
+                ev.best_world_score = l.score;
+                let mut marker = None;
+                if dungeon.hidden || l.score < WORLD_ACCEPT {
+                    if dungeon.hidden { tab_player = None; candidates.clear(); automatic = None; }
+                } else if
+                    last_marker_scan.elapsed() >= Duration::from_millis(250) {
+                    marker = crate::vision::tab_player_marker(&frame);
+                    if let Some(point) = marker.and_then(|p| l.player_in_sanctuary(p,screen_aspect)) {
+                        candidates = routes_at(point);
+                        automatic = if candidates.len() == 1 { Some(candidates[0]) } else { None };
+                        tab_player = Some((point,Instant::now()));
+                    }
+                    last_marker_scan = Instant::now();
+                }
+                ev.world_map = Some(AutoWorldMatch {
+                    player_on_map: marker,
+                    route_id: automatch::templates()[l.route_idx].id.clone(),
+                    rect: NormRect { x, y, width: w, height: h },
+                    confidence: l.score,
+                });
+                ev.status = format!("전체 지도 정합됨 ({:.2})", l.score);
+            } else if ev.status.is_empty() {
+                last_marker_scan = long_ago;
+                ev.status = format!("전체 지도에서 순환로 탐색 중 (최고 {:.2})", ev.best_world_score);
+            }
+        } else {
+            last_marker_scan = long_ago;
+            if state != "in_game" || dungeon.hidden { tab_player = None; }
+            world.leave(state == "in_game" && !dungeon.hidden);
+            ev.status = if state == "in_game" { "Tab 지도 대기" } else { "로딩/메뉴 화면" }.into();
+        }
+
+        if state == "in_game" && dungeon.hidden {
+            ev.status = "던전 · 미니맵 경로 숨김".into();
+            mini = None;
+            candidates.clear();
+            automatic = None;
+        } else if let Some(rect) = tracked_rect {
+            if pin.or(automatic).is_some() || !candidates.is_empty() {
+                let roi = crate::vision::pixel_rect(win.width as u32, win.height as u32, &rect);
+                if tracker_roi != Some(roi) {
+                    mini = None;
+                    tracker_roi = Some(roi);
+                }
+                let (x, y, side) = crate::vision::center_square(roi);
+                let patch = if fast_rect.is_some() {
+                    frame
+                } else {
+                    image::imageops::crop_imm(&frame, x, y, side, side).to_image()
+                };
+                let tracker = mini.get_or_insert_with(|| {
+                    let routes = pin.or(automatic).map(|idx| vec![idx]).unwrap_or_else(|| candidates.clone());
+                    Session::new(&corrections, routes, tab_player)
+                });
+                if let Some((m, source)) = tracker.locate(&patch, &corrections) {
+                    let idx = m.route_idx;
+                    if pin.is_none() { automatic = Some(idx); }
+                    ev.best_minimap_score = m.score;
+                    ev.minimap = Some(AutoMiniMatch {
+                        route_id: automatch::templates()[idx].id.clone(),
+                        confidence: m.score, player_x: m.cx, player_y: m.cy, minimap_rect: rect,
+                        view_span_x: m.span_x * roi.2 as f32 / side as f32,
+                        view_span_y: m.span_y() * roi.3 as f32 / side as f32,
+                    });
+                    ev.status = if tracker.stationary() {
+                        "미니맵 현재 위치 확인됨".into()
+                    } else {
+                        match source {
+                            MiniSource::Absolute => format!("미니맵 현재 위치 추적 ({:.2})", m.score),
+                            MiniSource::Motion => "미니맵 지형 이동 추적 중".into(),
+                            MiniSource::Held => "마지막 위치에서 지형 확인 중".into(),
+                        }
+                    };
+                } else {
+                    ev.status = "고정 순환로에서 현재 위치 확인 중".into();
+                }
+            }
+        } else {
+            mini = None;
+        }
+        ev.pinned_route_id = pin.or(automatic).map(|idx| automatch::templates()[idx].id.clone());
+        if cfg.attach_to_diablo && (ev.world_map.is_some() || ev.minimap.is_some()) {
+            let now = find_diablo_window(Some(overlay_hwnd));
+            if !now.found || !now.is_foreground ||
+                (now.x, now.y, now.width, now.height) != (win.x, win.y, win.width, win.height) {
+                continue;
+            }
+        }
+        if cfg.visible { ev.publish(&send,&mut last_event); }
+
+        let elapsed = tick_start.elapsed();
+        let target = if ev.minimap.is_some() && mini.as_ref().is_some_and(Session::stationary) {
+            Duration::from_millis(33)
+        } else if ev.minimap.is_some() {
+            MINIMAP_TICK
+        } else if mini.is_some() {
+            Duration::from_millis(45)
+        } else if ev.world_map.is_some() || ev.searching {
+            Duration::from_millis(83)
+        } else if state == "world_map" {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(500)
+        };
+        let target = if cfg.visible { target } else { target.max(Duration::from_millis(125)) };
+        if elapsed < target {
+            std::thread::park_timeout(target - elapsed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dungeon_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_minimap_skips_publication_but_movement_and_hiding_do_not() {
+        let mut event = AutoVisionEvent {
+            window: WindowRectInfo { found:true,is_foreground:true,x:0,y:0,width:1000,height:600,window_title:"Diablo IV".into() },
+            pinned_route_id:Some("route".into()),screen_state:"in_game".into(),world_map:None,
+            minimap:Some(AutoMiniMatch { route_id:"route".into(), confidence:0.82, player_x:0.2,
+                player_y:0.3,minimap_rect:NormRect { x:0.8,y:0.02,width:0.15,height:0.15 },
+                view_span_x:0.1,view_span_y:0.1 }),
+            best_world_score:0.,best_minimap_score:0.82,ocr_text:None,ocr_route_hint:None,searching:false,status:"확인됨".into(),
+        };
+        let initial = event.clone();
+        event.minimap.as_mut().unwrap().confidence = 0.83;
+        assert!(initial.same_display(&event));
+        event.minimap.as_mut().unwrap().player_x += 0.001;
+        assert!(!initial.same_display(&event));
+        event.minimap = None;
+        assert!(!initial.same_display(&event));
+        let mut lost_focus = initial.clone();
+        lost_focus.window.is_foreground = false;
+        assert!(!initial.same_display(&lost_focus));
+    }
+
+    #[test]
+    fn dungeon_hides_until_a_later_confirmed_outdoor_map() {
+        let mut d = DungeonMap::default();
+        assert!(!d.hidden);
+        d.observe_layers(Some(true));
+        for _ in 0..2 { d.observe_layers(Some(false)); }
+        d.confirm_outdoor_terrain();
+        assert!(d.hidden);
+
+        d.leave_map();
+        assert!(d.hidden);
+        d.observe_layers(Some(false));
+        d.observe_layers(None);
+        d.observe_layers(Some(false));
+        d.confirm_outdoor_terrain();
+        assert!(d.hidden);
+        d.observe_layers(Some(false));
+        assert!(d.hidden);
+        d.confirm_outdoor_terrain();
+        assert!(!d.hidden);
+    }
+}

@@ -1,0 +1,68 @@
+import { useEffect, useRef } from 'react';
+
+export interface ToolbarState {
+  routeName: string;
+  status: string;
+  isLocked: boolean;
+  pickers: boolean;
+  choice: string;
+  routes: { value: string; name: string }[];
+  overview: boolean;
+}
+
+type ToolbarProps = ToolbarState & {
+  onClose(): void;
+  onRoute(value: string): void;
+  onMode(overview: boolean): void;
+  onExit(): void;
+  confirmRequest?: number;
+};
+
+export function ToolbarView({ routeName, status, isLocked, pickers, choice, routes,
+  overview, onClose, onRoute, onMode, onExit, confirmRequest = 0 }: ToolbarProps) {
+  const exitDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (confirmRequest && !exitDialog.current?.open) exitDialog.current?.showModal();
+  }, [confirmRequest]);
+
+  return (
+    <aside className="fixed left-1/2 top-2 z-50 -translate-x-1/2 rounded-md bg-slate-950/85 px-3 py-1.5 text-xs text-slate-100">
+      <div className="flex items-center gap-3 whitespace-nowrap">
+        {routeName && <strong className="text-amber-300">{routeName}</strong>}
+        <span role="status">{status}</span>
+        {isLocked ? <span className="text-slate-400">F9 설정</span> :
+          <button onClick={onClose} className="text-amber-300">설정 닫기 (F9)</button>}
+      </div>
+      {!isLocked && (
+        <div className="mt-2 border-t border-slate-700 pt-2">
+          <div className="flex flex-wrap items-center gap-3">
+            {pickers && <>
+              <label>순환로 <select className="rounded bg-slate-800 px-1 py-1" value={choice}
+                onChange={(e) => onRoute(e.target.value)}>
+                <option value="">현재 지역 자동 선택</option>
+                {routes.map((r) => <option key={r.value} value={r.value}>{r.name}</option>)}
+              </select></label>
+              <label>지도 <select value={overview ? "sanctuary_all" : "auto"} onChange={(e) => onMode(e.target.value === 'sanctuary_all')}
+                className="rounded bg-slate-800 px-1 py-1">
+                <option value="auto">현재 순환로</option>
+                <option value="sanctuary_all">성역 전체</option>
+              </select></label>
+            </>}
+            <span className="text-slate-400">지도 D4Guides · 경로 인벤</span>
+            <button type="button" aria-haspopup="dialog" onClick={() => exitDialog.current?.showModal()} className="ml-auto rounded px-2 py-1 text-red-300 hover:bg-slate-800">
+              프로그램 종료
+            </button>
+          </div>
+          <dialog ref={exitDialog} aria-labelledby="exit-question" className="fixed inset-0 m-auto h-fit w-fit rounded-lg border border-slate-700 bg-slate-950 p-4 text-slate-100 shadow-xl backdrop:bg-black/35">
+            <h2 id="exit-question" className="text-sm font-semibold">오버레이를 종료할까요?</h2>
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" onClick={() => exitDialog.current?.close()} className="rounded bg-slate-800 px-3 py-1.5 hover:bg-slate-700">취소</button>
+              <button type="button" onClick={() => { exitDialog.current?.close(); onExit(); }} className="rounded bg-red-800 px-3 py-1.5 text-white hover:bg-red-700">종료</button>
+            </div>
+          </dialog>
+          <footer className="mt-2 text-center text-slate-400">제작. sangkyu86</footer>
+        </div>
+      )}
+    </aside>
+  );
+}

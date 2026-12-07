@@ -1,0 +1,220 @@
+use super::*;
+use crate::native::canvas::DrawingSystem;
+
+#[test]
+fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() {
+    use dia4_overlay_lib::{
+        overlay::WindowRectInfo,
+        worker::{AutoMiniMatch, AutoWorldMatch},
+    };
+    let atlas = Atlas::load().unwrap();
+    let route = &atlas.routes[0];
+    let opts = Options { sanctuary: false };
+    let mut event = AutoVisionEvent {
+        pinned_route_id: Some(route.id.clone()),
+        window: WindowRectInfo {
+            found: true,
+            is_foreground: true,
+            x: -1800,
+            y: 50,
+            width: 1600,
+            height: 800,
+            window_title: String::new(),
+        },
+        screen_state: "in_game".into(),
+        world_map: None,
+        minimap: Some(AutoMiniMatch {
+            route_id: route.id.clone(),
+            confidence: 0.9,
+            player_x: 0.5,
+            player_y: 0.45,
+            minimap_rect: rect(0.75, 0.125, 0.125, 0.25),
+            view_span_x: 0.4,
+            view_span_y: 0.4,
+        }),
+        best_world_score: 0.,
+        best_minimap_score: 0.9,
+        ocr_text: None,
+        ocr_route_hint: None,
+        searching: false,
+        status: String::new(),
+    };
+    let scene = |e: &AutoVisionEvent| Scene::from_event(&atlas, e, 0, Some(0), &opts, false, true);
+    assert_eq!(
+        scene(&event).unwrap().bounds,
+        Bounds {
+            x: -600,
+            y: 150,
+            w: 200,
+            h: 200
+        }
+    );
+    assert!(Scene::from_event(&atlas, &event, 0, Some(1), &opts, false, true).is_none());
+    event.minimap = None;
+    assert!(scene(&event).is_none());
+    event.screen_state = "world_map".into();
+    event.world_map = Some(AutoWorldMatch {
+        route_id: "sanctuary-overview".into(),
+        rect: rect(0., 0., 1., 1.),
+        confidence: 0.9,
+        player_on_map: None,
+    });
+    assert_eq!(
+        atlas.frame(event.world_map.as_ref().unwrap(), &route.id),
+        Some(route.bounds_in_sanctuary)
+    );
+    assert!(scene(&event).is_some());
+    event.window.is_foreground = false;
+    assert!(scene(&event).is_none());
+}
+
+#[test]
+fn tab_visit_dots_keep_their_pixel_diameter_while_zooming_and_panning() {
+    let _drawing = DrawingSystem::start().unwrap();
+    let mut atlas = Atlas::load().unwrap();
+    atlas.routes.truncate(1);
+    atlas.routes[0].route_points.truncate(1);
+    let visit = atlas.routes[0].route_points[0];
+    let c = Canvas::new(96, 96).unwrap();
+    for all in [false, true] {
+        let center = if all {
+            visit.at(atlas.routes[0].bounds_in_sanctuary)
+        } else {
+            p(visit.x, visit.y)
+        };
+        let mut first = Vec::new();
+        for (i, (w, h)) in [(600., 350.), (1200., 703.), (3000., 1600.)]
+            .into_iter()
+            .enumerate()
+        {
+            let x = 30 + i as i32 * 6;
+            let y = 50 - i as i32 * 3;
+            let frame = rect(x as f32 - center.X * w, y as f32 - center.Y * h, w, h);
+            c.begin(w / 1200., h / 703., frame.x, frame.y).unwrap();
+            c.screen_coordinates().unwrap();
+            world_points(&c, &atlas, 0, all, frame);
+            let ink: Vec<_> = c
+                .pixels()
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v >> 24 >= 128)
+                .map(|(j, _)| ((j % 96) as i32 - x, (j / 96) as i32 - y))
+                .collect();
+            assert!(ink.len() >= if all { 35 } else { 100 });
+            if i == 0 {
+                first = ink;
+            } else {
+                assert_eq!(ink, first);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_embedded_preview_and_its_route_render_without_external_codecs() {
+    let _drawing = DrawingSystem::start().unwrap();
+    let atlas = Atlas::load().unwrap();
+    assert_eq!(atlas.routes.len(), 14);
+    assert_eq!(
+        atlas
+            .routes
+            .iter()
+            .map(|r| r.route_points.len())
+            .sum::<usize>(),
+        302
+    );
+    let c = Canvas::new(640, 400).unwrap();
+    let mut signatures = std::collections::HashSet::new();
+    for i in 0..=atlas.routes.len() {
+        let all = i == atlas.routes.len();
+        let j = i % atlas.routes.len();
+        let r = &atlas.routes[j];
+        let id = if all { "sanctuary" } else { &r.id };
+        let h = 1200.
+            / if all {
+                atlas.sanctuary_aspect_ratio
+            } else {
+                r.aspect_ratio
+            };
+        let preview = Preview::load(data::preview(id).unwrap()).unwrap();
+        c.begin(640. / 1200., 400. / h, 0., 0.).unwrap();
+        c.background(&preview, 1200., h);
+        let pixels = c.pixels();
+        assert!(
+            pixels.iter().filter(|v| **v >> 24 > 240).count() > 250_000,
+            "{id}: background"
+        );
+        signatures.insert(
+            pixels
+                .iter()
+                .step_by(511)
+                .fold(0u64, |hash, v| hash.wrapping_mul(31) ^ u64::from(*v)),
+        );
+        world(&c, &atlas, j, all, h);
+        assert!(
+            c.pixels()
+                .iter()
+                .filter(|v| **v == GOLD || **v == 0xffffde63 || **v == 0xfffde047)
+                .count()
+                > 20,
+            "{id}: route"
+        );
+    }
+    assert_eq!(signatures.len(), 15);
+}
+
+#[test]
+fn hud_surface_is_transparent_outside_route_and_shows_return_arrow() {
+    let _drawing = DrawingSystem::start().unwrap();
+    let atlas = Atlas::load().unwrap();
+    let r = &atlas.routes[0];
+    let c = Canvas::new(240, 240).unwrap();
+    for off_route in [false, true] {
+        c.begin(1., 1., 0., 0.).unwrap();
+        c.clip_minimap().unwrap();
+        let center = if off_route {
+            Point { x: 2., y: 2. }
+        } else {
+            r.path_vertices[0]
+        };
+        let scale = 800.;
+        mini(
+            &c,
+            r,
+            rect(
+                120. - scale * center.x,
+                120. - scale * center.y,
+                scale,
+                scale,
+            ),
+        );
+        let px = c.pixels();
+        assert!(px[..240 * 3].iter().all(|v| *v == 0));
+        assert!(
+            px.iter().enumerate().any(|(i, v)| i % 240 > 110
+                && i % 240 < 130
+                && i / 240 > 110
+                && i / 240 < 130
+                && (v & 0xff00) > ((v >> 8) & 0xff00)
+                && *v >> 24 > 128),
+            "player"
+        );
+        assert!(
+            px.iter().filter(|v| **v == GOLD).count() > 5,
+            "route or return arrow"
+        );
+        if off_route {
+            assert!(px
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v == GOLD)
+                .all(|(i, _)| (i % 240).abs_diff(120).max((i / 240).abs_diff(120)) > 85));
+        }
+    }
+}
+
+#[test]
+fn crossing_rounded_hud_counts_even_with_both_ends_outside() {
+    assert!(intersects_hud(p(-30., 55.), p(300., 55.)));
+    assert!(!intersects_hud(p(3., 7.), p(7., 3.)));
+}

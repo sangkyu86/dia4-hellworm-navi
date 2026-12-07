@@ -1,0 +1,697 @@
+use super::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::time::{Duration, Instant};
+
+#[path = "minimap_landmarks.rs"]
+mod landmarks;
+use landmarks::Landmarks;
+
+pub fn routes_at((x, y): (f32, f32)) -> Vec<usize> {
+    templates()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let [left, top, w, h] = t.bounds;
+            // The HUD footprint can overlap a route just beyond the map crop.
+            (t.id != OVERVIEW_ID
+                && (-0.08..=1.08).contains(&((x - left) / w))
+                && (-0.08..=1.08).contains(&((y - top) / h)))
+            .then_some(i)
+        })
+        .collect()
+}
+
+fn route_distance(pose: &MiniLock) -> f32 {
+    let path = &templates()[pose.route_idx].path;
+    path.iter()
+        .zip(path.iter().cycle().skip(1))
+        .map(|(a, b)| {
+            let (x, y) = (
+                (pose.cx - a.0) / pose.span_x,
+                (pose.cy - a.1) / pose.span_y(),
+            );
+            let (dx, dy) = ((b.0 - a.0) / pose.span_x, (b.1 - a.1) / pose.span_y());
+            let t = ((x * dx + y * dy) / (dx * dx + dy * dy).max(1e-10)).clamp(0., 1.);
+            (x - t * dx).hypot(y - t * dy)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+fn choose(mut matches: Vec<MiniLock>) -> Option<MiniLock> {
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let best = matches.first()?;
+    if matches.get(1).is_none_or(|b| best.score - b.score >= 0.07) {
+        return Some(best.clone());
+    }
+    let cutoff = best.score - 0.07;
+    let global = |p: &MiniLock| {
+        let [x, y, w, h] = templates()[p.route_idx].bounds;
+        (x + w * p.cx, y + h * p.cy)
+    };
+    let (x, y) = global(best);
+    let span = best.sanctuary_span();
+    matches.retain(|m| m.score >= cutoff);
+    // Only use distance to the farming path when both maps agree on the geography.
+    if matches.iter().any(|m| {
+        let (u, v) = global(m);
+        (u - x).hypot(v - y) > 0.20 * span
+    }) {
+        return None;
+    }
+    matches.sort_by(|a, b| route_distance(a).total_cmp(&route_distance(b)));
+    (route_distance(&matches[1]) - route_distance(&matches[0]) > 0.08).then(|| matches[0].clone())
+}
+
+struct Request {
+    generation: u64,
+    routes: Vec<usize>,
+    seed: Option<(f32, f32)>,
+    predicted: Option<MiniLock>,
+    frame: RgbaImage,
+    captured: Instant,
+    reply: Sender<Option<(MiniLock, Instant)>>,
+}
+
+struct Candidate {
+    tracker: PinnedMinimapTracker,
+    landmarks: Landmarks,
+    trusted: u8,
+    trusted_pose: Option<MiniLock>,
+}
+
+impl Candidate {
+    fn measure(&mut self, job: &Request) -> Option<MiniLock> {
+        let frame = &job.frame;
+        let predicted = job
+            .predicted
+            .as_ref()
+            .filter(|p| p.route_idx == self.tracker.route);
+        let local = predicted
+            .and_then(|p| track_minimap(frame, p, p.signed.signum() as i8))
+            .filter(|p| p.score >= 0.60);
+        let recalled = || {
+            self.landmarks.recall(frame).filter(|p| {
+                let [x, y, w, h] = templates()[p.route_idx].bounds;
+                predicted.is_some()
+                    || job.seed.is_none_or(|(u, v)| {
+                        (((u - x) / w - p.cx) / p.span_x).hypot(((v - y) / h - p.cy) / p.span_y())
+                            < 0.35
+                    })
+            })
+        };
+        local.or_else(recalled).or_else(|| {
+            self.tracker
+                .locate(frame)
+                .and_then(|(p, source)| matches!(source, MiniSource::Absolute).then_some(p))
+        })
+    }
+
+    fn learn(&mut self, job: &Request, pose: &MiniLock) {
+        let [x, y, w, h] = templates()[pose.route_idx].bounds;
+        let near_tab = job.seed.is_some_and(|(u, v)| {
+            (((u - x) / w - pose.cx) / pose.span_x).hypot(((v - y) / h - pose.cy) / pose.span_y())
+                <= 0.24
+        });
+        let agrees = |p: &MiniLock| {
+            p.route_idx == pose.route_idx
+                && ((p.cx - pose.cx) / pose.span_x).hypot((p.cy - pose.cy) / pose.span_y()) < 0.22
+        };
+        let continued = self.trusted > 0
+            && self.trusted_pose.as_ref().is_some_and(agrees)
+            && job.predicted.as_ref().is_some_and(agrees);
+        if !(near_tab || continued) || pose.score < 0.63 {
+            self.trusted = 0;
+            return;
+        }
+        let guide = MiniLock {
+            source: TerrainSource::Luminance,
+            ..pose.clone()
+        };
+        if let Some(verified) =
+            mini_local(&job.frame, &guide, 2, &[1.], 0).filter(|m| m.score >= 0.63 && agrees(m))
+        {
+            self.trusted = if continued {
+                self.trusted.saturating_add(1)
+            } else {
+                1
+            };
+            self.trusted_pose = Some(verified.clone());
+            if self.trusted >= 3 {
+                self.landmarks.remember(&job.frame, &verified);
+            }
+        } else {
+            self.trusted = 0;
+        }
+    }
+}
+
+pub struct Corrections {
+    send: SyncSender<Request>,
+    generation: Arc<AtomicU64>,
+}
+
+impl Corrections {
+    pub fn new(cache: Option<PathBuf>) -> Self {
+        let (send, recv) = mpsc::sync_channel::<Request>(1);
+        let generation = Arc::new(AtomicU64::new(0));
+        let current = generation.clone();
+        std::thread::Builder::new()
+            .name("d4-minimap-registration".into())
+            .spawn(move || {
+                let mut candidates = Vec::<Candidate>::new();
+                let mut route_landmarks = HashMap::new();
+                let mut active = 0;
+                while let Ok(job) = recv.recv() {
+                    if job.generation != current.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if active != job.generation {
+                        for previous in candidates.drain(..) {
+                            route_landmarks.insert(previous.tracker.route, previous.landmarks);
+                        }
+                        candidates = job
+                            .routes
+                            .iter()
+                            .map(|&route| {
+                                let mut tracker = PinnedMinimapTracker::new(route);
+                                if let Some(seed) = job.seed {
+                                    tracker.seed_from_tab(seed);
+                                }
+                                Candidate {
+                                    tracker,
+                                    landmarks: route_landmarks.remove(&route)
+                                        .unwrap_or_else(|| Landmarks::load(&cache, route)),
+                                    trusted: 0,
+                                    trusted_pose: None,
+                                }
+                            })
+                            .collect();
+                        active = job.generation;
+                    }
+                    let mut matches = Vec::new();
+                    for c in &mut candidates {
+                        if job.generation != current.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if job.routes.contains(&c.tracker.route) {
+                            if let Some(p) = c.measure(&job) {
+                                matches.push(p);
+                            }
+                        }
+                    }
+                    let pose = choose(matches);
+                    if current.load(Ordering::Acquire) != active {
+                        continue;
+                    }
+                    if job
+                        .reply
+                        .send(pose.clone().map(|p| (p, job.captured)))
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if let Some(p) =
+                        pose.filter(|_| job.captured.elapsed() < Duration::from_millis(180))
+                    {
+                        if let Some(c) = candidates
+                            .iter_mut()
+                            .find(|c| c.tracker.route == p.route_idx)
+                        {
+                            c.learn(&job, &p);
+                        }
+                    } else {
+                        for c in &mut candidates {
+                            c.trusted = 0;
+                        }
+                    }
+                }
+            })
+            .expect("start minimap registration");
+        Self { send, generation }
+    }
+}
+
+// Sample terrain away from the player marker and the HUD border. Keep the
+// signature of a confirmed keyframe so small movements accumulate against it.
+fn terrain_signature(frame: &RgbaImage, dx: i32, dy: i32) -> [u8; 100] {
+    let mut samples = [0; 100];
+    for (i, value) in samples.iter_mut().enumerate() {
+        let x = 2 + i % 10;
+        let y = 2 + i / 10;
+        if (6..=7).contains(&x) && (6..=7).contains(&y) {
+            continue;
+        }
+        let col = (frame.width() * x as u32 / 14) as i32 + dx;
+        let row = (frame.height() * y as u32 / 14) as i32 + dy;
+        let pixel = frame.get_pixel(col as u32, row as u32);
+        *value = ((u16::from(pixel[0]) + 2 * u16::from(pixel[1]) + u16::from(pixel[2])) / 4) as u8;
+    }
+    samples
+}
+
+// Resolve one-pixel scrolling before falling back to the coarser 48-cell
+// displacement search. Require an unambiguous match across the sampled terrain.
+fn fine_motion(frame: &RgbaImage, previous: &[u8; 100], center: &[u8; 100]) -> Option<(i32, i32)> {
+    if frame.width() < 14 || frame.height() < 14 {
+        return None;
+    }
+    let difference = |s: &[u8; 100]| {
+        previous
+            .iter()
+            .zip(s)
+            .map(|(a, b)| u32::from(a.abs_diff(*b).min(32)))
+            .sum::<u32>()
+    };
+    let mut best = (difference(center), 0, 0);
+    let mut second = u32::MAX;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if (dx, dy) == (0, 0) {
+                continue;
+            }
+            let score = difference(&terrain_signature(frame, dx, dy));
+            if score < best.0 {
+                second = best.0;
+                best = (score, dx, dy);
+            } else {
+                second = second.min(score);
+            }
+        }
+    }
+    (best.0 <= 144 && second - best.0 >= 96 && (best.1, best.2) != (0, 0))
+        .then_some((best.1, best.2))
+}
+
+fn same_terrain(a: &[u8; 100], b: &[u8; 100]) -> bool {
+    let mut changed = 0;
+    let mut total = 0u32;
+    for (a, b) in a.iter().zip(b) {
+        let d = a.abs_diff(*b);
+        total += u32::from(d);
+        changed += usize::from(d > 5);
+        if changed > 3 || total > 110 {
+            return false;
+        }
+    }
+    true
+}
+
+pub struct Session {
+    generation: Arc<AtomicU64>,
+    id: u64,
+    routes: Vec<usize>,
+    seed: Option<((f32, f32), Instant)>,
+    pending: Option<Receiver<Option<(MiniLock, Instant)>>>,
+    submitted: Option<Instant>,
+    pose: Option<(MiniLock, Instant)>,
+    reference: Option<(Grid, Instant)>,
+    signature: Option<[u8; 100]>,
+    last_change: Instant,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.generation.compare_exchange(
+            self.id,
+            self.id + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+impl Session {
+    pub fn new(
+        service: &Corrections,
+        routes: Vec<usize>,
+        seed: Option<((f32, f32), Instant)>,
+    ) -> Self {
+        Self {
+            generation: service.generation.clone(),
+            id: service.generation.fetch_add(1, Ordering::AcqRel) + 1,
+            routes,
+            seed,
+            pending: None,
+            submitted: None,
+            pose: None,
+            reference: None,
+            signature: None,
+            last_change: Instant::now(),
+        }
+    }
+
+    pub fn stationary(&self) -> bool {
+        self.pose.is_some()
+            && self.signature.is_some()
+            && self.last_change.elapsed() >= Duration::from_millis(120)
+    }
+
+    pub fn locate(
+        &mut self,
+        frame: &RgbaImage,
+        service: &Corrections,
+    ) -> Option<(MiniLock, MiniSource)> {
+        let now = Instant::now();
+        let signature = terrain_signature(frame, 0, 0);
+        let unchanged = self
+            .signature
+            .as_ref()
+            .is_some_and(|s| same_terrain(s, &signature));
+        if unchanged {
+            if let (Some((pose, anchor)), Some((_, observed))) = (&self.pose, &mut self.reference) {
+                if self.pending.is_none()
+                    && anchor.elapsed() < Duration::from_millis(350)
+                    && observed.elapsed() < Duration::from_millis(180)
+                {
+                    *observed = now;
+                    return Some((pose.clone(), MiniSource::Motion));
+                }
+            }
+        } else {
+            self.last_change = now;
+        }
+        let grid = high_pass(&minimap_patch(frame, MOTION_GRID), 4);
+        let mut source = None;
+        if let (Some((pose, anchor)), Some((prev, observed))) =
+            (&mut self.pose, &mut self.reference)
+        {
+            if anchor.elapsed() < Duration::from_millis(900)
+                && observed.elapsed() < Duration::from_millis(180)
+            {
+                let shift = self
+                    .signature
+                    .as_ref()
+                    .filter(|_| !unchanged)
+                    .and_then(|s| fine_motion(frame, s, &signature))
+                    .map(|(dx, dy)| {
+                        (
+                            dx as f32 / frame.width() as f32,
+                            dy as f32 / frame.height() as f32,
+                        )
+                    })
+                    .or_else(|| {
+                        terrain_motion(prev, &grid).map(|(dx, dy)| {
+                            (
+                                dx as f32 / MOTION_GRID as f32,
+                                dy as f32 / MOTION_GRID as f32,
+                            )
+                        })
+                    });
+                if let Some((dx, dy)) = shift {
+                    pose.cx -= dx * pose.span_x;
+                    pose.cy -= dy * pose.span_y();
+                    if (dx, dy) != (0., 0.) {
+                        *prev = grid.clone();
+                        self.signature = Some(signature);
+                        self.last_change = now;
+                    }
+                    *observed = now;
+                    source = Some(MiniSource::Motion);
+                    if !(-0.15..=1.15).contains(&pose.cx) || !(-0.15..=1.15).contains(&pose.cy) {
+                        source = None;
+                    }
+                } else if observed.elapsed() < Duration::from_millis(150) {
+                    self.signature = None;
+                    source = Some(MiniSource::Held);
+                }
+            }
+        }
+        if source.is_none() && self.pose.is_some() {
+            // A lost visual anchor can also mean a portal or an unobserved loading
+            // frame. Discard every correction and Tab seed from the old scene.
+            *self = Self::new(service, self.routes.clone(), None);
+        }
+        if let Some(received) = self.pending.as_ref().map(|r| r.try_recv()) {
+            if !matches!(received, Err(mpsc::TryRecvError::Empty)) {
+                self.pending = None;
+            }
+            if let Ok(Some((candidate, captured))) = received {
+                // Project the asynchronous measurement onto this exact HUD frame.
+                // A capture from before a teleport must also pass fresh terrain verification.
+                let hint = self.pose.as_ref().map(|(p, _)| p).filter(|p| {
+                    p.route_idx == candidate.route_idx
+                        && ((p.cx - candidate.cx) / candidate.span_x)
+                            .hypot((p.cy - candidate.cy) / candidate.span_y())
+                            < 0.22
+                });
+                let center = MiniLock {
+                    cx: hint.map_or(candidate.cx, |p| p.cx),
+                    cy: hint.map_or(candidate.cy, |p| p.cy),
+                    ..candidate
+                };
+                if captured.elapsed() < Duration::from_secs(2) {
+                    if let Some(lock) =
+                        mini_local(frame, &center, 4, &[1.], center.signed.signum() as i8).filter(
+                            |p| {
+                                p.score >= 0.55
+                                    && (!matches!(source, Some(MiniSource::Motion))
+                                        || self.pose.as_ref().is_none_or(|(old, _)| {
+                                            ((p.cx - old.cx) / old.span_x)
+                                                .hypot((p.cy - old.cy) / old.span_y())
+                                                < 0.20
+                                        }))
+                            },
+                        )
+                    {
+                        // A correction can quantize to the same map cell for several
+                        // frames. Keep the motion keyframe so a slow departure from
+                        // that cell continues to accumulate displacement.
+                        let keep_reference = matches!(source, Some(MiniSource::Motion))
+                            && self.pose.as_ref().is_some_and(|(p, _)| {
+                                (p.cx, p.cy, p.span_x) == (lock.cx, lock.cy, lock.span_x)
+                            });
+                        self.routes = vec![lock.route_idx];
+                        self.pose = Some((lock, now));
+                        if !keep_reference {
+                            self.reference = Some((grid, now));
+                            self.signature = Some(signature);
+                        }
+                        source = Some(MiniSource::Absolute);
+                    }
+                }
+            }
+        }
+        let interval = Duration::from_millis(if self.pose.is_some() { 100 } else { 45 });
+        if self.pending.is_none() && self.submitted.is_none_or(|t| t.elapsed() >= interval) {
+            let (reply, receiver) = mpsc::channel();
+            let job = Request {
+                generation: self.id,
+                routes: self.routes.clone(),
+                seed: self
+                    .seed
+                    .filter(|(_, t)| t.elapsed() < Duration::from_secs(3))
+                    .map(|(p, _)| p),
+                predicted: self.pose.as_ref().map(|(p, _)| p.clone()),
+                frame: frame.clone(),
+                captured: now,
+                reply,
+            };
+            if service.send.try_send(job).is_ok() {
+                self.pending = Some(receiver);
+                self.submitted = Some(now);
+            }
+        }
+        Some((self.pose.as_ref()?.0.clone(), source?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (MiniLock, RgbaImage, (f32, f32)) {
+        let idx = route_index("nahantu-kurast").unwrap();
+        sample_at(idx, 0.38, -0.017)
+    }
+
+    fn sample_at(idx: usize, cx: f32, cy: f32) -> (MiniLock, RgbaImage, (f32, f32)) {
+        let t = &templates()[idx];
+        let p = MiniLock {
+            route_idx: idx,
+            cx,
+            cy,
+            span_x: 24. / t.w as f32,
+            score: 1.,
+            signed: 1.,
+            source: TerrainSource::Luminance,
+        };
+        let atlas = minimap_context(idx).unwrap();
+        let im = RgbaImage::from_fn(120, 120, |x, y| {
+            let col = (p.cx * t.w as f32).round() as i32 + HUD_MARGIN - 12 + (x / 5) as i32;
+            let row = (p.cy * t.h as f32).round() as i32 + HUD_MARGIN - 12 + (y / 5) as i32;
+            let v = atlas.v[row as usize * atlas.w + col as usize] as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let [x, y, w, h] = t.bounds;
+        let global = (x + p.cx * w, y + p.cy * h);
+        (p, im, global)
+    }
+
+    #[test]
+    fn each_route_recovers_a_seeded_reference_patch() {
+        let mut checked = 0;
+        for (idx, t) in templates()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != OVERVIEW_ID)
+        {
+            let &(cx, cy) = t.path.first().expect("route path");
+            let (p, frame, point) = sample_at(idx, cx, cy);
+            assert!(routes_at(point).contains(&idx), "{}", t.id);
+            let mut tracker = PinnedMinimapTracker::new(idx);
+            tracker.seed_from_tab(point);
+            let (result, _) = tracker.locate(&frame).expect(&t.id);
+            assert!(
+                (result.cx - p.cx).abs() < 0.025 && (result.cy - p.cy).abs() < 0.03,
+                "{}",
+                t.id
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 14);
+    }
+
+    #[test]
+    fn route_candidates_use_player_position_including_border() {
+        let (pose, _, point) = sample();
+        assert!(routes_at(point).contains(&pose.route_idx));
+        assert!(routes_at((-5., -5.)).is_empty());
+        assert!(!routes_at(point).contains(&route_index(OVERVIEW_ID).unwrap()));
+        let other = MiniLock {
+            route_idx: route_index("skovos-east").unwrap(),
+            ..pose.clone()
+        };
+        assert!(choose(vec![pose, other]).is_none());
+    }
+
+    #[test]
+    fn landmark_requires_repeated_guide_confirmation_and_survives_restart() {
+        let (pose, frame, point) = sample();
+        let dir = std::env::temp_dir().join(format!(
+            "dia4-landmark-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = Some(dir.clone());
+        let route = pose.route_idx;
+        let mut candidate = Candidate {
+            tracker: PinnedMinimapTracker::new(route),
+            landmarks: Landmarks::load(&root, route),
+            trusted: 0,
+            trusted_pose: None,
+        };
+        let (reply, _) = mpsc::channel();
+        let mut job = Request {
+            generation: 1,
+            routes: vec![route],
+            seed: None,
+            predicted: Some(pose.clone()),
+            frame,
+            captured: Instant::now(),
+            reply,
+        };
+        for _ in 0..3 {
+            candidate.learn(&job, &pose);
+        }
+        assert!(!dir.exists());
+        job.seed = Some(point);
+        for _ in 0..2 {
+            candidate.learn(&job, &pose);
+        }
+        assert!(!dir.exists());
+        candidate.learn(&job, &pose);
+        let reopened = Landmarks::load(&root, route);
+        let verified = reopened.recall(&job.frame).unwrap();
+        assert!((verified.cx - pose.cx).abs() < 0.015);
+        assert!(reopened.recall(&RgbaImage::new(120, 120)).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn single_pixel_motion_requires_a_unique_terrain_match() {
+        let image = RgbaImage::from_fn(128, 128, |x, y| {
+            let v = (x * 53 ^ y * 97 ^ (x * y * 13)) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let a = image::imageops::crop_imm(&image, 1, 1, 120, 120).to_image();
+        let b = image::imageops::crop_imm(&image, 2, 0, 120, 120).to_image();
+        assert_eq!(
+            fine_motion(
+                &b,
+                &terrain_signature(&a, 0, 0),
+                &terrain_signature(&b, 0, 0)
+            ),
+            Some((-1, 1))
+        );
+        let flat = RgbaImage::new(120, 120);
+        assert_eq!(fine_motion(&flat, &[0; 100], &[0; 100]), None);
+    }
+
+    #[test]
+    fn identical_frames_reuse_only_a_recently_verified_pose() {
+        let (pose, frame, point) = sample();
+        let cs = Corrections::new(None);
+        let now = Instant::now();
+        let mut session = Session::new(&cs, vec![pose.route_idx], Some((point, now)));
+        session.pose = Some((pose.clone(), now));
+        session.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), now));
+        session.signature = Some(terrain_signature(&frame, 0, 0));
+        session.last_change = now - Duration::from_millis(200);
+        let (still, _) = session.locate(&frame, &cs).unwrap();
+        assert_eq!((still.cx, still.cy), (pose.cx, pose.cy));
+        assert!(session.stationary() && session.pending.is_none());
+        session.pose.as_mut().unwrap().1 = now - Duration::from_millis(400);
+        session.locate(&frame, &cs);
+        assert!(session.pending.is_some());
+        session.locate(&RgbaImage::new(frame.width(), frame.height()), &cs);
+        assert!(!session.stationary());
+    }
+
+    #[test]
+    fn expired_motion_discards_an_inflight_correction_even_on_similar_terrain() {
+        let (pose, frame, point) = sample();
+        let service = Corrections::new(None);
+        let now = Instant::now();
+        let mut session = Session::new(&service, vec![pose.route_idx], Some((point, now)));
+        let original = session.id;
+        session.reference = Some((
+            high_pass(&minimap_patch(&frame, MOTION_GRID), 4),
+            now - Duration::from_millis(220),
+        ));
+        session.pose = Some((pose.clone(), now));
+        let (send, recv) = mpsc::channel();
+        send.send(Some((pose, now))).unwrap();
+        session.pending = Some(recv);
+        assert!(session.locate(&frame, &service).is_none());
+        assert_ne!(session.id, original);
+        assert!(session.seed.is_none());
+    }
+
+    #[test]
+    fn delayed_registration_cannot_publish_on_a_new_or_blank_hud() {
+        let (pose, _, point) = sample();
+        let service = Corrections::new(None);
+        let previous = Session::new(
+            &service,
+            vec![pose.route_idx],
+            Some((point, Instant::now())),
+        );
+        let (send, recv) = mpsc::channel();
+        let mut session = Session::new(&service, vec![pose.route_idx], None);
+        let id = session.id;
+        drop(previous);
+        assert_eq!(service.generation.load(Ordering::Acquire), id);
+        send.send(Some((pose, Instant::now()))).unwrap();
+        session.pending = Some(recv);
+        assert!(session
+            .locate(&RgbaImage::new(120, 120), &service)
+            .is_none());
+        drop(session);
+        assert_ne!(service.generation.load(Ordering::Acquire), id);
+    }
+}
