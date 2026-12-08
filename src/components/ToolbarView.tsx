@@ -48,7 +48,6 @@ export function ToolbarView({ routeName, status, isLocked, pickers, choice, rout
                 <option value="sanctuary_all">성역 전체</option>
               </select></label>
             </>}
-            <span className="text-slate-400">지도 D4Guides · 경로 인벤</span>
             <button type="button" aria-haspopup="dialog" onClick={() => exitDialog.current?.showModal()} className="ml-auto rounded px-2 py-1 text-red-300 hover:bg-slate-800">
               프로그램 종료
             </button>

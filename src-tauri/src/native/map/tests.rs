@@ -114,15 +114,25 @@ fn tab_visit_dots_keep_their_pixel_diameter_while_zooming_and_panning() {
 fn every_embedded_preview_and_its_route_render_without_external_codecs() {
     let _drawing = DrawingSystem::start().unwrap();
     let atlas = Atlas::load().unwrap();
-    assert_eq!(atlas.routes.len(), 14);
+    assert_eq!(atlas.routes.len(), 17);
     assert_eq!(
         atlas
             .routes
             .iter()
             .map(|r| r.route_points.len())
             .sum::<usize>(),
-        302
+        364
     );
+    for route in &atlas.routes {
+        let mut vertices = route.path_vertices.iter();
+        for (index, visit) in route.route_points.iter().enumerate() {
+            assert!(
+                vertices.any(|v| v.x == visit.x && v.y == visit.y),
+                "{} visit {} is missing or out of order on the path",
+                route.id, index + 1
+            );
+        }
+    }
     let c = Canvas::new(640, 400).unwrap();
     let mut signatures = std::collections::HashSet::new();
     for i in 0..=atlas.routes.len() {
@@ -160,7 +170,7 @@ fn every_embedded_preview_and_its_route_render_without_external_codecs() {
             "{id}: route"
         );
     }
-    assert_eq!(signatures.len(), 15);
+    assert_eq!(signatures.len(), atlas.routes.len() + 1);
 }
 
 #[test]

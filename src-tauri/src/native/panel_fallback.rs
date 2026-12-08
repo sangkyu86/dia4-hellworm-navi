@@ -300,12 +300,6 @@ impl Menu {
                         label(rect(14, 44, 44, 28), "순환로", MUTED, DT_LEFT);
                         label(rect(338, 44, 38, 28), "지도", MUTED, DT_LEFT);
                     }
-                    label(
-                        rect(14, h - 62, 275, 26),
-                        "지도 D4Guides · 경로 인벤",
-                        MUTED,
-                        DT_LEFT,
-                    );
                     label(rect(0, h - 30, w, 25), "제작. sangkyu86", MUTED, DT_CENTER);
                 } else {
                     label(rect(w - 92, 2, 80, 28), "F9 설정", MUTED, DT_RIGHT);

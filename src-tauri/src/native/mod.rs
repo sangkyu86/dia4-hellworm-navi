@@ -345,7 +345,7 @@ pub fn run() -> io::Result<()> {
         let latest = Arc::new(Mutex::new(None));
         let out = latest.clone();
         let target = hwnd as isize;
-        let cache = dia4_overlay_lib::data_dir().map(|p| p.join("minimap-landmarks-v2-a86e6a6250"));
+        let cache = dia4_overlay_lib::data_dir().map(|p| p.join("minimap-landmarks-v3-a86e6a6250"));
         let thread = worker::spawn(shared.clone(), cache, move |event| {
             if let Ok(mut slot) = out.lock() {
                 let notify = slot.is_none();

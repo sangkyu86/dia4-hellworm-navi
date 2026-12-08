@@ -85,7 +85,7 @@ export const WorldMapOverlay: React.FC<{
 
       {isSanctuaryAll ? (
         <>
-          {/* All 14 regional loops on Sanctuary global map */}
+          {/* Regional loops projected onto the Sanctuary map */}
           {routes.map((rt) => {
             const b = rt.boundsInSanctuary;
             if (!b || rt.pathVertices.length < 2) return null;

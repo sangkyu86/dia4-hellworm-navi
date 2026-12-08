@@ -346,13 +346,14 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             ev.searching = world.searching();
             ev.ocr_text = world.text.clone();
             ev.ocr_route_hint = world.hint.map(|i| automatch::templates()[i].id.clone());
-            if let Some(l) = lock {
-                ev.screen_state = "world_map".into();
-                dungeon.confirm_outdoor_terrain();
+            let verified = lock.is_some();
+            if let Some(l) = lock.as_ref().or_else(|| world.held_pose()) {
+                if verified { dungeon.confirm_outdoor_terrain(); }
                 let (x, y, w, h) = l.rect(screen_aspect);
-                ev.best_world_score = l.score;
+                let confidence = if verified { l.score } else { 0.0 };
+                ev.best_world_score = confidence;
                 let mut marker = None;
-                if dungeon.hidden || l.score < WORLD_ACCEPT {
+                if dungeon.hidden || confidence < WORLD_ACCEPT {
                     if dungeon.hidden { tab_player = None; candidates.clear(); automatic = None; }
                 } else if
                     last_marker_scan.elapsed() >= Duration::from_millis(250) {
@@ -368,9 +369,10 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     player_on_map: marker,
                     route_id: automatch::templates()[l.route_idx].id.clone(),
                     rect: NormRect { x, y, width: w, height: h },
-                    confidence: l.score,
+                    confidence,
                 });
-                ev.status = format!("전체 지도 정합됨 ({:.2})", l.score);
+                ev.status = if verified { format!("전체 지도 정합됨 ({:.2})", l.score) }
+                    else { "지도 위치 확인 중".into() };
             } else if ev.status.is_empty() {
                 last_marker_scan = long_ago;
                 ev.status = format!("전체 지도에서 순환로 탐색 중 (최고 {:.2})", ev.best_world_score);

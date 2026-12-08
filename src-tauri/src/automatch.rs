@@ -654,7 +654,7 @@ pub(crate) fn search_world_cancellable(screen_img: &RgbaImage, candidates: &[usi
     let top = height / 5;
     let patch = image::imageops::crop_imm(screen_img, left, top, width - 2*left, height - 2*top).to_image();
     let routes: Vec<_> = candidates.iter().copied().filter(|&i| templates()[i].id != OVERVIEW_ID).collect();
-    // The 14 regional templates share a width. Each requested patch scale
+    // The regional templates share a width. Each requested patch scale
     // can be sampled and filtered once for all references of that width.
     let mut patches = HashMap::new();
     for &i in &routes {
@@ -827,10 +827,43 @@ fn search_world_plane(screen_img: &RgbaImage, candidates: &[usize], polarity: i8
     Some(WorldSearchResult { best: refined.into_iter().next()?, runner_up })
 }
 
-/// Cheap per-frame tracking around the previous lock (handles map pan / zoom).
+/// Track small motions locally; a wheel step can scale around any point in the viewport.
 pub fn track_world(screen_img: &RgbaImage, lock: &WorldLock, polarity: i8) -> Option<WorldLock> {
     let fine = fine_world_grid(screen_img);
-    refine_world(&fine, lock, 0.035, 5, 5, polarity, &AtomicBool::new(false))
+    let cancel = AtomicBool::new(false);
+    let local = refine_world(&fine, lock, 0.035, 5, 5, polarity, &cancel);
+    if local.as_ref().is_some_and(|p| {
+        p.score >= WORLD_ACCEPT.max(lock.score * 0.8) && (p.f / lock.f - 1.0).abs() < 0.032
+    }) {
+        return local;
+    }
+    let coarse = high_pass(&image_to_grid(screen_img, COARSE_W, None), 5);
+    if !coarse.v.iter().any(|v| v.abs() > 2.0) {
+        return local;
+    }
+    let mut best = local;
+    // Check ordinary wheel steps first. A large jump only pays for the outer scales.
+    for (first, last) in [(0i32, 4i32), (5, 9)] {
+        let seed = (-last..=last).filter(|step| step.abs() >= first).filter_map(|step| {
+            let ratio = 2.0_f32.powf(step as f32 / 8.0);
+            let seed = WorldLock {
+                f: lock.f * ratio,
+                ox: 0.5 + (lock.ox - 0.5) * ratio,
+                oy: 0.5 + (lock.oy - 0.5) * ratio,
+                ..lock.clone()
+            };
+            // A pivot at the viewport edge can shift its centre by half the zoom delta.
+            let radius = (0.5 * (ratio - 1.0).abs() * coarse.w.max(coarse.h) as f32).ceil() as i32 + 2;
+            refine_world(&coarse, &seed, 0.0, 1, radius, polarity, &cancel)
+        }).max_by(|a, b| a.score.total_cmp(&b.score));
+        let zoom = seed.and_then(|s| refine_world(&fine, &s, 0.055, 9, 6, polarity, &cancel))
+            .filter(|p| p.score >= WORLD_ACCEPT);
+        best = best.into_iter().chain(zoom).max_by(|a, b| a.score.total_cmp(&b.score));
+        if best.as_ref().is_some_and(|p| p.score >= 0.65) {
+            break;
+        }
+    }
+    best
 }
 
 // ---------------------------------------------------------------------------

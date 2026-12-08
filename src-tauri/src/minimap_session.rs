@@ -550,7 +550,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 14);
+        assert_eq!(checked, 17);
     }
 
     #[test]

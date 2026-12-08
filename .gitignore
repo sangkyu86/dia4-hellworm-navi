@@ -1,15 +1,38 @@
+# Rust 빌드 결과와 무설치 배포본
 /src-tauri/target/
 /target/
 /release/
+/dia4-overlay.exe
+*.rs.bk
+
+# 프런트엔드 의존성과 빌드 캐시
 /dist/
-/node_modules/
+node_modules/
 .pnpm-store/
+.vite/
+*.tsbuildinfo
+
+# 지도 생성기의 임시 작업 폴더와 로컬 타일 캐시
+/.d4guides-*/
+/dia4-map-tiles/
+/.venv/
 __pycache__/
 *.py[cod]
-*.tsbuildinfo
+
+# 로컬 환경 설정과 로그
 .env
 .env.*
 !.env.example
+.cargo/credentials.toml
+.cargo/credentials
+*.pfx
+*.p12
 *.log
-/Thumbs.db
-/Desktop.ini
+
+# 개발 도구의 개인 설정과 운영체제 메타데이터
+/.vs/
+/.idea/workspace.xml
+*.suo
+Thumbs.db
+Desktop.ini
+.DS_Store

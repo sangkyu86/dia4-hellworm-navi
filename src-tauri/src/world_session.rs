@@ -65,6 +65,91 @@ mod tests {
             [automatch::route_index("nahantu-kurast").unwrap()]
         );
     }
+
+    #[test]
+    fn open_tab_tracks_off_centre_zoom_in_and_out_without_dropping_the_route() {
+        use image::{imageops, Rgba};
+
+        for (id, file, w, h) in [
+            ("hawezar-wejinani", "hawezar-wejinani", 800u32, 450u32),
+            (automatch::OVERVIEW_ID, "sanctuary", 1050, 450),
+        ] {
+            let route = automatch::route_index(id).unwrap();
+            let map = image::open(format!(
+                "{}/resources/previews/{file}.webp",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .into_rgba8();
+            let mut session = WorldSession::new();
+            for (step, scale) in [1.0f32, 1.22, 1.62, 1.12, 0.78, 1.32, 2.25, 3.8, 2.0, 1.05]
+                .into_iter()
+                .enumerate()
+            {
+                let width = (w as f32 * scale).round() as u32;
+                let scaled = imageops::resize(
+                    &map,
+                    width,
+                    width * map.height() / map.width(),
+                    imageops::FilterType::Triangle,
+                );
+                let left = (w as f32 * (0.73 * (1.0 - scale) + 0.012 * step as f32)).round() as i64;
+                let top = (h as f32 * (0.28 * (1.0 - scale) - 0.01 * step as f32)).round() as i64;
+                let mut frame = RgbaImage::from_pixel(w, h, Rgba([18, 18, 18, 255]));
+                imageops::overlay(&mut frame, &scaled, left, top);
+                if step == 0 {
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    while session.locate(&frame, &[route]).is_none() {
+                        assert!(Instant::now() < deadline, "initial lock for {id}");
+                        std::thread::park_timeout(Duration::from_millis(10));
+                    }
+                }
+                let pose = session
+                    .locate(&frame, &[route])
+                    .unwrap_or_else(|| panic!("lost {id} at step {step}, scale {scale}"));
+                assert_eq!(pose.route_idx, route);
+                assert!(
+                    (pose.f - scale).abs() < 0.04,
+                    "{id}, step {step}, expected {scale}: {pose:?}"
+                );
+                assert!((pose.ox - left as f32 / w as f32).abs() < 0.025, "{pose:?}");
+                assert!((pose.oy - top as f32 / h as f32).abs() < 0.035, "{pose:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn transient_miss_is_display_only_and_expires_or_clears_on_leaving_tab() {
+        let route = automatch::route_index("skovos-east").unwrap();
+        let frame = image::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/previews/skovos-east.webp"
+        ))
+        .unwrap()
+        .into_rgba8();
+        let pose = automatch::search_world(&frame, &[route], 0).unwrap().best;
+        let blank = RgbaImage::new(frame.width(), frame.height());
+        for gameplay in [true, false] {
+            let mut session = WorldSession::new();
+            session.routes.push(route);
+            session.current = Some(Confirmed {
+                pose: pose.clone(),
+                view: MapView::read(&frame),
+                verified: Instant::now(),
+                distinct: true,
+            });
+            assert!(session.locate(&blank, &[route]).is_none());
+            assert_eq!(session.held_pose().unwrap().route_idx, route);
+            assert!(session.searching());
+            session.current.as_mut().unwrap().verified -= DISPLAY_GRACE;
+            assert!(session.held_pose().is_none());
+            session.current.as_mut().unwrap().verified = Instant::now();
+            session.leave(gameplay);
+            assert!(
+                session.held_pose().is_none() && session.previous.is_none() && !session.searching()
+            );
+        }
+    }
 }
 
 impl MapView {
@@ -98,6 +183,7 @@ impl MapView {
 }
 
 const WORLD_KEEP: f32 = 0.30;
+const DISPLAY_GRACE: Duration = Duration::from_millis(250);
 
 fn ocr_hint(text: &str) -> Vec<usize> {
     let norm = crate::ocr::normalize(text);
@@ -265,6 +351,14 @@ impl WorldSession {
         self.pending.is_some()
     }
 
+    /// Display only. A missed frame cannot confirm an outdoor map or anchor the HUD.
+    pub fn held_pose(&self) -> Option<&WorldLock> {
+        self.current
+            .as_ref()
+            .filter(|last| self.misses > 0 && last.verified.elapsed() <= DISPLAY_GRACE)
+            .map(|last| &last.pose)
+    }
+
     pub fn locate(&mut self, frame: &RgbaImage, routes: &[usize]) -> Option<&WorldLock> {
         if self.routes != routes {
             // Pinning a recognized route puts it first on the next UI update.
@@ -290,14 +384,15 @@ impl WorldSession {
                 last.view = view;
                 last.verified = Instant::now();
                 self.misses = 0;
+                self.pending = None;
+                self.rejected = None;
                 return self.current.as_ref().map(|l| &l.pose);
             }
-            self.misses += 1;
-            if self.misses < 3 {
-                return None;
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= 3 && last.verified.elapsed() > DISPLAY_GRACE {
+                self.current = None;
+                self.misses = 0;
             }
-            self.current = None;
-            self.misses = 0;
         }
         if let Some(last) = self
             .previous
@@ -352,6 +447,7 @@ impl WorldSession {
                                     verified: Instant::now(),
                                     distinct,
                                 });
+                                self.misses = 0;
                                 return self.current.as_ref().map(|l| &l.pose);
                             }
                         }

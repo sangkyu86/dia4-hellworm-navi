@@ -6,7 +6,7 @@
 
 ## 1. 프로젝트 목적 및 절대 안전 원칙 (Zero-Intrusion Guardrails)
 
-디아블로4 실행 창 위에 **지옥벌레 파밍 순환로 14개와 경로 위 방문점 302곳**를 표시하는 외부 투명 오버레이 애플리케이션입니다.
+디아블로4 실행 창 위에 **지옥벌레 파밍 순환로 17개와 경로 위 방문점 364곳**를 표시하는 외부 투명 오버레이 애플리케이션입니다.
 
 ### 반드시 지켜야 할 안전 규칙
 오버레이는 OS가 제공하는 창 정보와 데스크톱 화면만 사용하며, **게임 프로세스와 완전히 격리**되어야 합니다.
@@ -50,27 +50,30 @@ cargo check --manifest-path src-tauri/Cargo.toml
 ## 3. 완료된 작업 내역 요약
 
 ### 3.1 D4Guides 지형과 인벤 순환로
-- 지도와 순간이동진은 [D4Guides](https://d4guides.gg/ko/world-map), 순환로와 방문점은 [인벤 게시글](https://www.inven.co.kr/board/diablo4/6023/11484)에서 가져옵니다.
+- 지도와 순간이동진은 [D4Guides](https://d4guides.gg/ko/world-map), 순환로와 방문점은 [인벤 게시글](https://www.inven.co.kr/board/diablo4/6023/11499)에서 가져옵니다.
 - **`src/data/sanctuaryHellworms.json` 생성 완료:**
-  - **순환로 방문점 302곳**. 전체 지도와 지역 지도가 동일한 `routePoints`를 사용합니다.
-  - **7개 전 지역 · 14개 최적 순환로** (`routes`):
-    1. `kehjistan-north-desert` — 케지스탄 · 북부 사막 (황실 도서관, 22곳) **[기본 선택 루트]**
-    2. `nahantu-kurast` — 나한투 (쿠라스트 부두, 20곳)
+  - **순환로 방문점 364곳**. 전체 지도와 지역 지도가 동일한 `routePoints`를 사용합니다.
+  - **7개 전 지역 · 17개 최적 순환로** (`routes`):
+    1. `kehjistan-north-desert` — 케지스탄 · 북부 사막 (황실 도서관, 21곳) **[기본 선택 루트]**
+    2. `nahantu-kurast` — 나한투 · 쿠라스트 부두 (쿠라스트 부두, 21곳)
     3. `nahantu-samuk` — 나한투 · 사무크 (사무크, 24곳)
-    4. `scosglen-marowen` — 스코스글렌 (마로웬, 23곳)
-    5. `scosglen-forest` — 스코스글렌 · 숲 (파로브루, 21곳)
-    6. `skovos-west` — 스코보스 · 서쪽 (멍텅구리의 채석장, 20곳)
+    4. `scosglen-marowen` — 스코스글렌 · 마로웬 (마로웬, 23곳)
+    5. `scosglen-forest` — 스코스글렌 · 숲 (파로브루, 23곳)
+    6. `skovos-west` — 스코보스 · 서쪽 (멍텅구리의 채석장, 22곳)
     7. `skovos-east` — 스코보스 · 동쪽 (티리엘의 야영지, 20곳)
-    8. `dry-steppes-jirandai` — 메마른 평원 (지란다이, 20곳)
-    9. `fractured-peaks-ne` — 조각난 봉우리 · 북동부 (곰 부족 도피처, 23곳)
-    10. `fractured-peaks-nw` — 조각난 봉우리 · 북서부 (메네스타드, 20곳)
-    11. `hawezar-wejinani` — 하웨자르 (웨지나니, 22곳)
-    12. `hawezar-marsh` — 하웨자르 · 습지 (라카트 성채의 폐허: 내부 안뜰, 23곳)
-    13. `kehjistan-geakul` — 케지스탄 (게아 쿨, 23곳)
-    14. `kehjistan-coast` — 케지스탄 · 해안 (강철늑대단 야영지, 21곳)
+    8. `dry-steppes-jirandai` — 메마른 평원 · 남부 (지란다이, 28곳)
+    9. `fractured-peaks-ne` — 조각난 봉우리 · 북동부 (키요바샤드, 26곳)
+    10. `fractured-peaks-nw` — 조각난 봉우리 · 북서부 (메네스타드, 23곳)
+    11. `hawezar-wejinani` — 하웨자르 · 웨지나니 (웨지나니, 27곳)
+    12. `hawezar-marsh` — 하웨자르 · 습지 (라카트 성채의 폐허: 내부 안뜰, 21곳)
+    13. `kehjistan-geakul` — 케지스탄 · 남부 (게아 쿨, 21곳)
+    14. `kehjistan-coast` — 케지스탄 · 해안 (강철늑대단 야영지, 23곳)
+    15. `dry-steppes-north` — 메마른 평원 · 북부 (운명의 은신처, 21곳)
+    16. `dry-steppes-fields-of-hatred` — 메마른 평원 · 증오의 전장 (알주다, 11곳)
+    17. `kehjistan-fields-of-hatred` — 케지스탄 · 증오의 전장 (덴샤르, 9곳)
   - 모든 순환로는 **1번 시작점부터 시계 방향(`clockwise: true`) 순번 정렬**, 순간이동진이 지역 화면 안에 있을 때의 좌표(`waypointPos`), 성역 전체 지도 내 정규화 바운딩 박스(`boundsInSanctuary`)를 포함합니다. `boundsInD4Guides`는 성역 전체 화면이 차지하는 D4Guides 타일 좌표 범위입니다.
-- **`public/maps/*.avif` (15종):** D4Guides 타일에서 직접 생성한 미리보기입니다. `tools/build_map_previews.py`가 AVIF와 네이티브 WebP를 함께 생성합니다. `src-tauri/tests/fixtures/maps/`의 과거 PNG는 회귀 테스트에만 사용합니다.
-- **`src-tauri/resources/terrain_masks.bin` (`544.9 KB`):** 성역 전체(`320×262`) 및 14개 순환로(`240×141`)의 D4Guides 길 대비(`0..255`) 바이너리 템플릿 (`automatch.rs`에서 `include_bytes!`로 직접 내장).
+- **`public/maps/*.avif` (18종):** D4Guides 타일에서 직접 생성한 미리보기입니다. `tools/build_map_previews.py`가 AVIF와 네이티브 WebP를 함께 생성합니다. `src-tauri/tests/fixtures/maps/`의 과거 PNG는 회귀 테스트에만 사용합니다.
+- **`src-tauri/resources/terrain_masks.bin` (`644.2 KiB`):** 성역 전체(`320×262`) 및 17개 순환로(`240×141`)의 D4Guides 길 대비(`0..255`) 바이너리 템플릿 (`automatch.rs`에서 `include_bytes!`로 직접 내장).
 
 ### 3.2 Rust 백엔드 (`src-tauri/src/`)
 - **`overlay.rs`:**
@@ -82,7 +85,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
   - `compute_d4_minimap_rect`: 창 높이 비례 방식으로 16:9 / 16:10 / 21:9 해상도 공통 우상단 미니맵 정규화 영역 계산.
 - **`automatch.rs` (무설정 자동 지형 정합 엔진):**
   - UI 요소·아이콘·텍스트 픽셀에 가중치 `0`을 부여하고 국소 박스 평균을 차감(`high_pass`)하여 지옥물결 붉은 색조나 밝기 편차에 영향받지 않도록 정규화.
-  - **표시와 정합 범위:** 성역 전체 보기에는 각 순환로의 `routePoints` 302곳을 표시합니다. Tab 전체 지도 정합은 14개 순환로와 `sanctuary-overview`를 함께 검색합니다. 성역 템플릿이 일치하면 `boundsInSanctuary`로 선택한 순환로의 표시 영역을 계산합니다. 플레이 화면에서는 Tab에서 고정한 순환로만 미니맵 위치 추적 대상으로 사용합니다.
+  - **표시와 정합 범위:** 성역 전체 보기에는 각 순환로의 `routePoints` 364곳을 표시합니다. Tab 전체 지도 정합은 17개 순환로와 `sanctuary-overview`를 함께 검색합니다. 성역 템플릿이 일치하면 `boundsInSanctuary`로 선택한 순환로의 표시 영역을 계산합니다. 플레이 화면에서는 Tab에서 고정한 순환로만 미니맵 위치 추적 대상으로 사용합니다.
   - **전체 지도(`Tab` 또는 사용자 지정 키) 정합:** Coarse(최소 `48px` 폭, 15단계 로그 스케일) → Fine(최소 `128px` 폭 정밀 보정) 및 이후 프레임별 경량 추적(`track_world`)으로 지도 확대/축소(Zoom) 및 드래그 이동(Pan) 실시간 반영.
   - 2:1보다 넓은 화면에서는 중앙 지도부터 검색하고 일치 영역을 창 좌표로 환산합니다.
   - 전체 지도와 미니맵은 D4Guides 길 대비와 명암(`resources/d4guides_luma.bin`)으로 정합합니다. `tools/build_d4guides_terrain.py`가 같은 타일 버전과 지역 범위로 표시·인식 자산을 모두 생성하며, 지역 안에 들어오는 순간이동진의 좌표를 원본과 대조합니다.
@@ -92,7 +95,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 - **`worker.rs`:**
   - 백그라운드 스레드(`d4-auto-vision`)는 이동 중 목표 60Hz, 정지 중 약 30Hz, F8 숨김 중 최대 8Hz로 추적합니다. 150ms 간격으로 미니맵·Tab 버튼·로딩 표본을 한 번에 캡처하고 전환이 의심되면 전체 화면으로 확인합니다. 창 배치가 바뀌거나 울트라와이드 여백을 재확인할 때도 전체 화면을 읽습니다. 표시 중 좌표나 상태가 바뀌면 UI 스레드에 최신 스냅샷을 전달합니다.
   - 야외 Tab 지도에서 고유한 플레이어 화살표를 찾으면 동일 프레임의 지형 정합으로 성역 좌표를 계산합니다. 지도를 닫으면 고정 순환로 주변부터 확인하고, 점수가 비슷한 미니맵 위치는 다음 프레임의 이동량과 대조합니다. 경로 가장자리 정합은 D4Guides 주변 지형(`resources/d4guides_minimap_context.png`)을 사용합니다.
-- **`native/`:** GDI+가 지도와 마커를 메모리 비트맵에 그립니다. `UpdateLayeredWindow`로 현재 지도 영역만 갱신합니다. F8/F9는 `RegisterHotKey`로 등록하고, F9는 설치된 WebView2에서 브라우저와 공유하는 `ToolbarView`와 종료 확인창을 표시합니다. 런타임을 사용할 수 없으면 `native/panel_fallback.rs`가 메뉴를 직접 그립니다. `pnpm build:panel`은 내장 React 메뉴를 갱신합니다. 표시 설정은 앱 로컬 데이터의 `display.json`, 데스크톱 미리보기는 EXE에 내장된 WebP 15장을 사용합니다.
+- **`native/`:** GDI+가 지도와 마커를 메모리 비트맵에 그립니다. `UpdateLayeredWindow`로 현재 지도 영역만 갱신합니다. F8/F9는 `RegisterHotKey`로 등록하고, F9는 설치된 WebView2에서 브라우저와 공유하는 `ToolbarView`와 종료 확인창을 표시합니다. 런타임을 사용할 수 없으면 `native/panel_fallback.rs`가 메뉴를 직접 그립니다. `pnpm build:panel`은 내장 React 메뉴를 갱신합니다. 표시 설정은 앱 로컬 데이터의 `display.json`, 데스크톱 미리보기는 EXE에 내장된 WebP 18장을 사용합니다.
 
 ### 3.3 별도 브라우저 미리보기 (`src/`)
 - **`types/route.ts`:** 데이터셋, 경로 프리셋, `AutoConfig`, `AutoVisionEvent` 등 전체 타입 정의.
@@ -100,7 +103,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
   - 경로는 내장 JSON만 사용합니다. 기본 상태는 게임 창 자동 연결, 자동 정합, 클릭 투과입니다.
   - 자동 순환로 선택은 Rust 워커가 담당합니다. Tab 플레이어 좌표에 겹친 후보는 HUD 지형으로 확인하고, 프론트엔드는 워커가 보낸 고정 경로와 수동 선택을 반영합니다.
 - **`components/WorldMapOverlay.tsx`:**
-  - 전체 지도(`Tab`) 및 `성역 전체(방문점 302곳)` 벡터 오버레이 렌더링.
+  - 전체 지도(`Tab`) 및 `성역 전체(방문점 364곳)` 벡터 오버레이 렌더링.
   - 이중 테두리 황금색 순환 경로선, 일정 간격 자동 회전 화살촉(`>`), 화면 픽셀 단위의 고정 크기 방문점, 순간이동진 다이아몬드 표시.
   - 디아블로4 미실행 시에는 자동으로 깨끗한 지형 배경을 함께 보여주고, 디아블로4 실행 감지 시 배경을 투명하게 전환.
 - **`components/MinimapOverlay.tsx`:**
@@ -120,13 +123,13 @@ cargo check --manifest-path src-tauri/Cargo.toml
 ├── build-release.ps1                # Windows x64 단독 EXE 빌드
 ├── package.json
 ├── public/
-│   └── maps/                        # D4Guides 지도 미리보기 AVIF 15종
+│   └── maps/                        # D4Guides 지도 미리보기 AVIF 18종
 ├── src/
 │   ├── App.tsx                      # 브라우저 미리보기
 │   ├── main.tsx
 │   ├── index.css
 │   ├── types/route.ts               # 공통 TypeScript 인터페이스
-│   ├── data/sanctuaryHellworms.json # 302곳 경로 방문점 + 14개 순환로 정밀 좌표 데이터
+│   ├── data/sanctuaryHellworms.json # 364곳 경로 방문점 + 17개 순환로 정밀 좌표 데이터
 │   ├── store/useOverlayStore.ts     # 내장 경로, 지도 고정 상태 및 표시 설정
 │   └── components/
 │       ├── WorldMapOverlay.tsx      # 전체 지도 & 성역 순환로 SVG 오버레이
@@ -137,7 +140,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
     ├── app.manifest                 # 사용자 권한, PerMonitorV2 DPI
     ├── build.rs                     # 자원 압축·WebP 내장, 실행 파일 리소스
     ├── resources/
-    │   └── terrain_masks.bin        # D4Guides 길 대비 15종 바이너리 템플릿 (헤더 바이트: 4D 54 34 44)
+    │   └── terrain_masks.bin        # D4Guides 길 대비 18종 바이너리 템플릿 (헤더 바이트: 4D 54 34 44)
     └── src/
         ├── lib.rs                   # 공유 인식 엔진과 데이터 경로
         ├── main.rs
@@ -156,7 +159,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 ### `terrain_masks.bin` 바이너리 구조
 `automatch.rs`가 읽는 바이너리 포맷은 리틀 엔디안 기준 다음과 같습니다:
 - Header: `[u32 magic = 0x4434544D][u32 entry_count]`
-- 현재 파일의 첫 8바이트는 `4D 54 34 44 0F 00 00 00`입니다. 앞 4바이트는 ASCII `MT4D`이고, 뒤 4바이트는 항목 수 15입니다. 재생성 시 매직 정수를 리틀 엔디안으로 기록합니다.
+- 현재 파일의 첫 8바이트는 `4D 54 34 44 12 00 00 00`입니다. 앞 4바이트는 ASCII `MT4D`이고, 뒤 4바이트는 항목 수 18입니다. 재생성 시 매직 정수를 리틀 엔디안으로 기록합니다.
 - Entry 반복: `[u16 id_len][utf8 id_bytes][u16 width][u16 height][f32 aspect_ratio][u8 * (width * height) walkable_density]`
 
 ### 이어서 진행할 만한 고도화 작업 후보
