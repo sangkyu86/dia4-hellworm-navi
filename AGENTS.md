@@ -1,12 +1,25 @@
-# AGENTS.md — Diablo IV 지옥벌레 파밍 경로 오버레이 (`dia4-tools`)
+# AGENTS.md — Diablo IV 지옥벌레 파밍 경로 오버레이 (`dia4-hellworm-navi`)
 
-이 문서는 다른 AI 에이전트나 개발자가 현재 프로젝트를 즉시 파악하고 이어서 작업할 수 있도록 작성된 핸드오프 가이드입니다.
+이 문서는 다른 AI 에이전트나 개발자가 현재 프로젝트를 즉시 파악하고 이어서 작업할 수 있도록 작성된 핸드오프 가이드입니다. 오버레이 제작자는 **sangkyu86**입니다. [사용자 안내](README.md)
 
 ---
 
 ## 1. 프로젝트 목적 및 절대 안전 원칙 (Zero-Intrusion Guardrails)
 
-디아블로4 실행 창 위에 **지옥벌레 파밍 순환로 17개와 경로 위 방문점 364곳**를 표시하는 외부 투명 오버레이 애플리케이션입니다.
+디아블로4 실행 창 위에 **지옥벌레 파밍 순환로 17개와 경로 위 방문점 364곳**을 표시하는 외부 투명 오버레이 애플리케이션입니다.
+
+### 실행과 조작
+
+Windows 10 x64 버전 2004 이상 또는 Windows 11 x64에서 `dia4-overlay.exe`를 실행한다. 게임은 창 모드 또는 테두리 없는 전체 화면으로 열고 야외에서 Tab 지도를 열어 현재 위치를 맞춘다. 게임을 실행하기 전에는 경로 미리보기를 사용할 수 있다. [무설치 단일 EXE 다운로드](https://github.com/sangkyu86/dia4-hellworm-navi/releases/latest/download/dia4-overlay.exe)
+
+| 조작 | 결과 |
+| --- | --- |
+| Tab 지도 열기 | 지형과 플레이어 위치를 찾아 순환로를 표시한다. 확대·축소와 드래그에 경로선이 따라가고 방문점 원은 화면에서 같은 크기를 유지한다. |
+| Tab 지도 닫기 | 야외에서 고정한 경로를 미니맵에 투영한다. 경로가 화면 밖에 있으면 복귀 방향을 화살표로 표시한다. |
+| F8 / F9 | F8은 오버레이 표시·숨김, F9는 설정 열기·닫기다. |
+| 트레이 아이콘 | 좌클릭으로 설정을 연다. 우클릭 메뉴에서 표시·숨김, 설정, 종료를 선택한다. 종료 시 확인창이 열린다. |
+
+F9 메뉴는 설치된 WebView2로 내장 React 화면을 연다. WebView2를 사용할 수 없는 PC에서는 같은 EXE가 메뉴를 직접 그린다. 표시 설정은 `%LOCALAPPDATA%\com.dia4tools.hellworm\display.json`에 저장한다.
 
 ### 반드시 지켜야 할 안전 규칙
 오버레이는 OS가 제공하는 창 정보와 데스크톱 화면만 사용하며, **게임 프로세스와 완전히 격리**되어야 합니다.
@@ -25,7 +38,7 @@
 - **브라우저 미리보기:** React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + Zustand 5.
 
 ### 환경 실행 주의사항
-1. Windows EXE는 Rust x64 MSVC 도구 체인과 Windows SDK로 빌드합니다. 브라우저 미리보기나 내장 React 메뉴를 변경할 때 Node v24.13.1과 pnpm을 사용합니다.
+1. Windows EXE는 Rust stable x64 MSVC, Visual Studio Build Tools의 C++ 데스크톱 개발 도구와 Windows SDK로 빌드합니다. 브라우저 미리보기나 내장 React 메뉴를 변경할 때 Node v24.13.1과 pnpm 9를 사용합니다.
 2. **Rust Dev 최적화:** 실시간 멀티스케일 ZNCC 지형 매칭 연산 속도를 위해 `src-tauri/Cargo.toml`에 `[profile.dev] opt-level = 2`가 설정되어 있습니다. 제거하지 마세요.
 
 ### 주요 명령어
@@ -36,10 +49,14 @@
 # 프론트엔드 단독 타입 체크 및 번들 빌드
 fnm use 24.13.1  # fnm이 설정된 셸에서 실행
 node -v          # v24.13.1 확인
+pnpm install --frozen-lockfile
 pnpm build
 
 # Rust 백엔드 컴파일 검증
 cargo check --manifest-path src-tauri/Cargo.toml
+
+# 인식·상태 전환·네이티브 렌더링 테스트
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 
 # Windows x64 무설치 배포 파일 빌드 (release/dia4-overlay.exe)
 .\build-release.ps1
@@ -75,6 +92,8 @@ cargo check --manifest-path src-tauri/Cargo.toml
 - **`public/maps/*.avif` (18종):** D4Guides 타일에서 직접 생성한 미리보기입니다. `tools/build_map_previews.py`가 AVIF와 네이티브 WebP를 함께 생성합니다. `src-tauri/tests/fixtures/maps/`의 과거 PNG는 회귀 테스트에만 사용합니다.
 - **`src-tauri/resources/terrain_masks.bin` (`644.2 KiB`):** 성역 전체(`320×262`) 및 17개 순환로(`240×141`)의 D4Guides 길 대비(`0..255`) 바이너리 템플릿 (`automatch.rs`에서 `include_bytes!`로 직접 내장).
 
+`pathVertices`는 굽은 길까지 표현하는 선의 꼭짓점이고, `routePoints`는 화면에 점으로 표시하는 방문 위치다. 현재 경로는 모두 시계 방향으로 닫힌다. 지역 지도 좌표 `(u, v)`는 0~1 범위다. `boundsInSanctuary`가 `(x, y, width, height)`이면 성역 좌표는 `(x + u × width, y + v × height)`다. 같은 방식으로 `boundsInD4Guides`를 적용하면 타일 좌표를 얻는다. `waypointPos`는 순간이동진이 해당 지역 지도 안에 있을 때만 들어간다.
+
 ### 3.2 Rust 백엔드 (`src-tauri/src/`)
 - **`overlay.rs`:**
   - `Diablo IV Main Window Class` 및 창 제목(`Diablo IV` / `디아블로 IV`) 탐색, 클라이언트 영역 스크린 좌표 계산(`GetClientRect` + `ClientToScreen`), 포그라운드 포커스 감지.
@@ -91,7 +110,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
   - 전체 지도와 미니맵은 D4Guides 길 대비와 명암(`resources/d4guides_luma.bin`)으로 정합합니다. `tools/build_d4guides_terrain.py`가 같은 타일 버전과 지역 범위로 표시·인식 자산을 모두 생성하며, 지역 안에 들어오는 순간이동진의 좌표를 원본과 대조합니다.
 - **`ocr.rs`:**
   - Tab 지형 후보가 경합할 때 지역명 영역을 읽습니다. OCR로 하나의 순환로를 특정하고 지형도 그 후보를 지지할 때 선택합니다. 던전 층 목록 검사는 독립적으로 수행합니다.
-- **`world_session.rs`**는 전체 탐색을 별도 스레드에서 실행하고 현재 화면의 지형으로 결과를 재검증합니다. 지도를 닫거나 던전을 확인하거나 창이 변경되면 대기 중인 결과를 폐기합니다. 재개방 시에는 10초 이내의 일치 지형을 다시 검증합니다.
+- **`world_session.rs`**는 전체 탐색을 별도 스레드에서 실행하고 현재 화면의 지형으로 결과를 재검증합니다. 지도를 닫거나 던전을 확인하거나 창이 변경되면 대기 중인 결과를 폐기합니다. 재개방 시에는 10초 이내의 일치 지형을 다시 검증합니다. 줌 중 정합이 끊기면 재탐색하면서 마지막 위치를 최대 250ms 동안 표시합니다. 이 위치는 플레이어 좌표 확정에 사용하지 않습니다.
 - **`worker.rs`:**
   - 백그라운드 스레드(`d4-auto-vision`)는 이동 중 목표 60Hz, 정지 중 약 30Hz, F8 숨김 중 최대 8Hz로 추적합니다. 150ms 간격으로 미니맵·Tab 버튼·로딩 표본을 한 번에 캡처하고 전환이 의심되면 전체 화면으로 확인합니다. 창 배치가 바뀌거나 울트라와이드 여백을 재확인할 때도 전체 화면을 읽습니다. 표시 중 좌표나 상태가 바뀌면 UI 스레드에 최신 스냅샷을 전달합니다.
   - 야외 Tab 지도에서 고유한 플레이어 화살표를 찾으면 동일 프레임의 지형 정합으로 성역 좌표를 계산합니다. 지도를 닫으면 고정 순환로 주변부터 확인하고, 점수가 비슷한 미니맵 위치는 다음 프레임의 이동량과 대조합니다. 경로 가장자리 정합은 D4Guides 주변 지형(`resources/d4guides_minimap_context.png`)을 사용합니다.
@@ -162,6 +181,21 @@ cargo check --manifest-path src-tauri/Cargo.toml
 - 현재 파일의 첫 8바이트는 `4D 54 34 44 12 00 00 00`입니다. 앞 4바이트는 ASCII `MT4D`이고, 뒤 4바이트는 항목 수 18입니다. 재생성 시 매직 정수를 리틀 엔디안으로 기록합니다.
 - Entry 반복: `[u16 id_len][utf8 id_bytes][u16 width][u16 height][f32 aspect_ratio][u8 * (width * height) walkable_density]`
 
+### 변경 작업별 진입점
+
+| 수정 대상 | 먼저 볼 파일과 함께 갱신할 항목 |
+| --- | --- |
+| 경로와 방문점 | [경로 JSON](src/data/sanctuaryHellworms.json)에서 ID, 순번, 경로선, 지역 범위, 순간이동진을 대조한다. 지역 범위가 바뀌면 기존 미니맵 캐시가 다른 좌표를 가리키는지도 확인한다. |
+| 지도 자산 | [생성기](tools/build_d4guides_terrain.py)가 고정된 타일 버전과 순간이동진 좌표를 검사한다. AVIF 미리보기, EXE용 WebP, 지형 마스크, 명암·미니맵 주변 지형을 같은 데이터로 생성한다. |
+| F9와 트레이 | [공유 React 메뉴](src/components/ToolbarView.tsx), [WebView2 패널](src-tauri/src/native/panel.rs), [자체 그리기 메뉴](src-tauri/src/native/panel_fallback.rs), [트레이](src-tauri/src/native/tray.rs)를 확인한다. |
+| EXE 패키징 | [Rust 빌드 스크립트](src-tauri/build.rs)가 경로·지형을 압축하고 ID별 미리보기, 아이콘, Windows 매니페스트를 연결한다. [릴리스 스크립트](build-release.ps1)가 x64 배포 파일을 만든다. |
+
+### 지도 변경 후 검증
+
+지도 자산을 재생성할 때는 AVIF 인코딩을 지원하는 Pillow와 NumPy가 있는 Python 환경에서 `python tools/build_d4guides_terrain.py`를 실행한다. 생성기는 D4Guides 메타데이터와 타일을 조회하며 로컬 타일 캐시를 재사용한다. 기본 EXE 빌드에는 저장소에 포함된 자산을 사용한다.
+
+경로를 수정한 뒤에는 원문의 방문 순서와 급회전 구간을 먼저 대조한다. 그다음 전체 지도·지역 지도에서 같은 점이 맞는지, Tab 줌과 던전 전환에서 표시가 올바른지, 미니맵에서 경로를 다시 찾는지 확인한다. 자동 테스트는 저장된 지도와 생성한 프레임으로 이를 검증한다. 실제 게임에서는 UI 배율, 해상도, 창 가림이 별도로 영향을 줄 수 있다. [지도 인식 통합 테스트](src-tauri/tests/map_views.rs) · [네이티브 표시 테스트](src-tauri/src/native/map/tests.rs)
+
 ### 이어서 진행할 만한 고도화 작업 후보
 1. **실제 인게임 해상도·그래픽 환경별 정합 정밀 튜닝:**
    - 21:9 울트라와이드, HDR 활성화, 밝기 설정 차이에 따라 `src-tauri/src/vision.rs`의 `classify_from_image` 지도 탭 색상 기준 및 `compute_d4_minimap_rect` 여백 상수, `automatch.rs`의 `WORLD_ACCEPT(0.42)` 수치를 실측 스크린샷 기준으로 미세 보정할 수 있습니다.
@@ -170,3 +204,13 @@ cargo check --manifest-path src-tauri/Cargo.toml
    - 초기 기획에서 논의된 지옥물결 남은 시간 / 월드 보스 타이머 위젯 및 수수께끼의 고통받는 궤짝 위치를 레이어로 추가할 수 있습니다.
 3. **경로 진행도 시각화 개선:**
    - 이미 방문한 지옥벌레 포인트를 반투명 처리하거나 리스폰 내부 쿨타임 표시 기능을 추가할 수 있습니다.
+
+## 6. 배포와 문제 확인
+
+배포 산출물은 `release\dia4-overlay.exe`다. v0.1.0에서는 이 파일 한 개를 GitHub Release에 첨부했다. 다음 버전도 같은 첨부 파일명을 쓰면 README의 최신 버전 링크가 이어진다. 게시 후 README 링크로 받은 파일과 로컬 산출물의 SHA-256을 비교하면 업로드 결과를 확인할 수 있다. 빌드 결과, 의존성, 로컬 타일 캐시, 인증 정보는 Git에서 제외하고 빌드 입력인 내장 자산과 잠금 파일은 추적한다. [릴리스 기록](https://github.com/sangkyu86/dia4-hellworm-navi/releases) · [제외 규칙](.gitignore)
+
+| 증상 | 확인할 내용 |
+| --- | --- |
+| 야외에서 경로가 보이지 않음 | F8 표시 상태와 게임 창 포커스를 확인하고, 다른 창이 지도를 가리지 않은 상태에서 야외 Tab 지도를 연다. |
+| 던전을 나온 뒤 미니맵에 경로가 없음 | 야외 Tab 지도에서 플레이어 위치와 순환로를 확인한 뒤 지도를 닫는다. |
+| React 메뉴 수정이 EXE에 반영되지 않음 | `pnpm build`로 `src-tauri/resources/settings.html.gz`를 다시 만든 뒤 EXE를 빌드한다. WebView2가 없는 PC에서 보이는 화면은 자체 그리기 메뉴에서 확인한다. |
