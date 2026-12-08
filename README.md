@@ -4,6 +4,8 @@
 
 디아블로 IV의 Tab 지도와 미니맵에 지옥벌레 파밍 순환로를 겹쳐 보여주는 Windows용 오버레이입니다. 성역 7개 지역의 순환로 17개와 방문점 364곳을 담았습니다. Windows가 캡처한 화면에서 지형을 찾아 경로를 맞추며, 게임 창 위에 마우스 클릭이 통과하는 레이어를 그립니다.
 
+**[Windows x64 무설치 EXE 다운로드](https://github.com/sangkyu86/dia4-hellworm-navi/releases/latest/download/dia4-overlay.exe)**
+
 ## 실행과 조작
 
 1. Windows 10 x64 버전 2004 이상 또는 Windows 11 x64에서 `dia4-overlay.exe`를 실행합니다. 배포 파일은 약 4MB의 무설치 단일 EXE입니다.
