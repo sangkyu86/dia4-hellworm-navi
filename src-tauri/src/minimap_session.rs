@@ -633,6 +633,21 @@ mod tests {
     }
 
     #[test]
+    fn hud_recovers_the_selected_route_near_its_edge_without_a_tab_arrow() {
+        let (expected, frame, _) = sample();
+        let service = Corrections::new(None);
+        let mut session = Session::new(&service, vec![expected.route_idx], None);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let pose = loop {
+            if let Some((pose, _)) = session.locate(&frame, &service) { break pose; }
+            assert!(Instant::now() < deadline, "no HUD match at the edge of the selected route");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert_eq!(pose.route_idx, expected.route_idx);
+        assert!((pose.cx - expected.cx).abs() < 0.02 && (pose.cy - expected.cy).abs() < 0.02);
+    }
+
+    #[test]
     fn identical_frames_reuse_only_a_recently_verified_pose() {
         let (pose, frame, point) = sample();
         let cs = Corrections::new(None);

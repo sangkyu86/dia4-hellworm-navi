@@ -175,6 +175,44 @@ fn candidate_routes(cfg: &AutoConfig) -> Vec<usize> {
     }
     routes
 }
+#[derive(Default)]
+struct TabSelection {
+    candidates: Vec<usize>,
+    automatic: Option<usize>,
+    player: Option<((f32, f32), Instant)>,
+    verified_tab: Option<Instant>,
+}
+
+impl TabSelection {
+    fn observe(&mut self, route: usize, preferred: Option<usize>, point: Option<(f32, f32)>, now: Instant) {
+        self.verified_tab = Some(now);
+        if let Some(point) = point {
+            self.player = Some((point, now));
+            self.candidates = routes_at(point);
+            self.automatic = match self.candidates.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            };
+        } else if self.player.is_none() {
+            // Tab can display a regional route even when the player arrow is off-screen.
+            // Use that route as a HUD search candidate. Only HUD terrain can confirm it.
+            let region = |&i: &usize| automatch::templates()[i].id != automatch::OVERVIEW_ID;
+            self.candidates.clear();
+            self.candidates.extend(Some(route).filter(region).or(preferred.filter(region)));
+        }
+    }
+
+    fn leave_tab(&mut self, gameplay: bool, now: Instant) {
+        if !gameplay && !self.verified_tab.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+            *self = Self::default();
+        }
+    }
+
+    fn hud_routes(&self, manual: Option<usize>) -> Vec<usize> {
+        manual.or(self.automatic).map(|i| vec![i]).unwrap_or_else(|| self.candidates.clone())
+    }
+}
+
 pub fn spawn(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisionEvent) + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("d4-auto-vision".into())
         .spawn(move || run(shared, cache, send))
@@ -189,12 +227,10 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
 
     let corrections = Corrections::new(cache);
     let mut mini: Option<Session> = None;
-    let mut automatic = None;
-    let mut candidates = Vec::new();
+    let mut selection = TabSelection::default();
     let mut map_open = false;
     let mut dungeon = DungeonMap::default();
     let mut last_layers = long_ago;
-    let mut tab_player = None;
     let mut last_marker_scan = long_ago;
     let mut tracker_roi = None;
     let mut tracked_rect: Option<NormRect> = None;
@@ -229,8 +265,9 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             last_override = cfg.minimap_rect;
         }
         if layout_changed || active != was_active || route_changed {
-            tab_player = None;
-            candidates.clear();
+            selection.player = None;
+            selection.candidates.clear();
+            selection.verified_tab = None;
             map_open = false;
             last_marker_scan = long_ago;
             world.leave(false);
@@ -242,7 +279,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             || last_full_capture.elapsed() < Duration::from_secs(2));
         let probe_due = last_probe.elapsed() >= HUD_RECHECK;
         let mut ev = AutoVisionEvent {
-            pinned_route_id: pin.or(automatic).map(|i: usize| automatch::templates()[i].id.clone()),
+            pinned_route_id: pin.or(selection.automatic).map(|i: usize| automatch::templates()[i].id.clone()),
             window: win.clone(),
             screen_state: "other".into(),
             world_map: None,
@@ -293,8 +330,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             Ok(f) => f,
             Err(e) => {
                 mini = None;
-                tab_player = None;
-                candidates.clear();
+                selection = TabSelection::default();
                 map_open = false;
                 world.leave(false);
                 dungeon.leave_map();
@@ -312,12 +348,9 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             tracked_rect = Some(fast_rect.or(cfg.minimap_rect).unwrap_or_else(|| minimap_rect_from_frame(&frame)));
         }
         if state == "world_map" && !map_open {
-            candidates.clear();
-            automatic = None;
-            tab_player = None;
+            selection = TabSelection::default();
         }
         map_open = state == "world_map";
-        if state == "other" { candidates.clear(); automatic = None; }
 
         if state == "world_map" {
             // In the Korean dungeon map, the left floor selector lists
@@ -334,9 +367,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
 
         if state == "world_map" && dungeon.seen_this_opening {
             mini = None;
-            automatic = None;
-            candidates.clear();
-            tab_player = None;
+            selection = TabSelection::default();
             world.leave(false);
             ev.status = "던전 · 미니맵 경로 숨김".into();
         } else if state == "world_map" {
@@ -353,17 +384,16 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                 let confidence = if verified { l.score } else { 0.0 };
                 ev.best_world_score = confidence;
                 let mut marker = None;
-                if dungeon.hidden || confidence < WORLD_ACCEPT {
-                    if dungeon.hidden { tab_player = None; candidates.clear(); automatic = None; }
-                } else if
-                    last_marker_scan.elapsed() >= Duration::from_millis(250) {
-                    marker = crate::vision::tab_player_marker(&frame);
-                    if let Some(point) = marker.and_then(|p| l.player_in_sanctuary(p,screen_aspect)) {
-                        candidates = routes_at(point);
-                        automatic = if candidates.len() == 1 { Some(candidates[0]) } else { None };
-                        tab_player = Some((point,Instant::now()));
+                if dungeon.hidden {
+                    selection = TabSelection::default();
+                } else if verified && confidence >= WORLD_ACCEPT {
+                    if last_marker_scan.elapsed() >= Duration::from_millis(250) {
+                        marker = crate::vision::tab_player_marker(&frame);
+                        last_marker_scan = Instant::now();
                     }
-                    last_marker_scan = Instant::now();
+                    let point = marker.and_then(|p| l.player_in_sanctuary(p, screen_aspect));
+                    let preferred = cfg.preferred_route_id.as_deref().and_then(automatch::route_index);
+                    selection.observe(l.route_idx, preferred, point, Instant::now());
                 }
                 ev.world_map = Some(AutoWorldMatch {
                     player_on_map: marker,
@@ -379,7 +409,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             }
         } else {
             last_marker_scan = long_ago;
-            if state != "in_game" || dungeon.hidden { tab_player = None; }
+            selection.leave_tab(state == "in_game", Instant::now());
             world.leave(state == "in_game" && !dungeon.hidden);
             ev.status = if state == "in_game" { "Tab 지도 대기" } else { "로딩/메뉴 화면" }.into();
         }
@@ -387,10 +417,9 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         if state == "in_game" && dungeon.hidden {
             ev.status = "던전 · 미니맵 경로 숨김".into();
             mini = None;
-            candidates.clear();
-            automatic = None;
+            selection = TabSelection::default();
         } else if let Some(rect) = tracked_rect {
-            if pin.or(automatic).is_some() || !candidates.is_empty() {
+            if pin.or(selection.automatic).is_some() || !selection.candidates.is_empty() {
                 let roi = crate::vision::pixel_rect(win.width as u32, win.height as u32, &rect);
                 if tracker_roi != Some(roi) {
                     mini = None;
@@ -403,12 +432,11 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     image::imageops::crop_imm(&frame, x, y, side, side).to_image()
                 };
                 let tracker = mini.get_or_insert_with(|| {
-                    let routes = pin.or(automatic).map(|idx| vec![idx]).unwrap_or_else(|| candidates.clone());
-                    Session::new(&corrections, routes, tab_player)
+                    Session::new(&corrections, selection.hud_routes(pin), selection.player)
                 });
                 if let Some((m, source)) = tracker.locate(&patch, &corrections) {
                     let idx = m.route_idx;
-                    if pin.is_none() { automatic = Some(idx); }
+                    if pin.is_none() { selection.automatic = Some(idx); }
                     ev.best_minimap_score = m.score;
                     ev.minimap = Some(AutoMiniMatch {
                         route_id: automatch::templates()[idx].id.clone(),
@@ -432,7 +460,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         } else {
             mini = None;
         }
-        ev.pinned_route_id = pin.or(automatic).map(|idx| automatch::templates()[idx].id.clone());
+        ev.pinned_route_id = pin.or(selection.automatic).map(|idx| automatch::templates()[idx].id.clone());
         if cfg.attach_to_diablo && (ev.world_map.is_some() || ev.minimap.is_some()) {
             let now = find_diablo_window(Some(overlay_hwnd));
             if !now.found || !now.is_foreground ||
@@ -487,6 +515,32 @@ mod dungeon_tests {
         let mut lost_focus = initial.clone();
         lost_focus.window.is_foreground = false;
         assert!(!initial.same_display(&lost_focus));
+    }
+
+    #[test]
+    fn tab_to_hud_preserves_the_displayed_route_until_terrain_confirms_it() {
+        let now = Instant::now();
+        let region = automatch::route_index("dry-steppes-north").unwrap();
+        let manual = automatch::route_index("nahantu-kurast").unwrap();
+        let overview = automatch::route_index(automatch::OVERVIEW_ID).unwrap();
+        for map in [region, overview] {
+            let mut tab = TabSelection::default();
+            tab.observe(map, Some(region), None, now);
+            tab.leave_tab(false, now + Duration::from_millis(400));
+            tab.leave_tab(true, now + Duration::from_millis(500));
+            tab.leave_tab(false, now + Duration::from_millis(600));
+            tab.leave_tab(true, now + Duration::from_millis(700));
+            assert_eq!(tab.hud_routes(None), [region]);
+            assert_eq!(tab.hud_routes(Some(manual)), [manual]);
+            assert!(tab.automatic.is_none() && tab.player.is_none());
+        }
+        let mut tab = TabSelection::default();
+        tab.observe(region, None, None, now);
+        tab.leave_tab(false, now + Duration::from_secs(3));
+        assert!(tab.hud_routes(None).is_empty());
+        tab.observe(region, None, Some((-1., -1.)), now);
+        tab.observe(region, None, None, now);
+        assert!(tab.hud_routes(None).is_empty());
     }
 
     #[test]

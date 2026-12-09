@@ -1023,25 +1023,41 @@ fn mini_search_route(mm_img: &RgbaImage, route_idx: usize, spans: &[f32], polari
             continue;
         }
         let r = (pw / 10).max(2);
-        let patch = high_pass(&minimap_patch(mm_img, pw), r);
+        let patch = minimap_patch(mm_img, pw);
         if patch.valid_count() < (pw * pw) as f32 * 0.3 {
             continue;
         }
-        let res = with_template_hp(route_idx, r, source, |thp| {
+        let scan = |terrain: &Grid, patch: &Grid, pad: i32| {
             let step = if pw <= 16 { 1 } else { 2 };
             let (w,h) = (t.w as i32,t.h as i32);
+            let slide = |(x0,x1): (i32,i32), (y0,y1): (i32,i32)| {
+                slide_patch(terrain, patch, (x0+pad,x1+pad), (y0+pad,y1+pad), step, polarity)
+                    .map(|(s,r,x,y)| (s,r,x-pad,y-pad))
+            };
+            // A HUD patch can straddle the crop even with its centre inside.
+            let half = pw as i32 / 2;
+            let x0 = -half - w*8/100;
+            let y0 = -half - h*8/100;
+            let x1 = w - half + w*8/100;
+            let y1 = h - half + h*8/100;
             if let Some(first) = exclude {
                 let x = (first.cx*t.w as f32) as i32 - pw as i32/2;
                 let y = (first.cy*t.h as f32) as i32 - pw as i32/2;
                 let r = (0.30*first.span_x*t.w as f32).max(6.0) as i32;
-                [((0,x-r),(0,h)), ((x+r,w),(0,h)),
-                 ((x-r+1,x+r-1),(0,y-r)), ((x-r+1,x+r-1),(y+r,h))]
-                    .into_iter().filter_map(|(xs,ys)| slide_patch(thp, &patch, xs, ys, step, polarity))
+                [((x0,x-r),(y0,y1)), ((x+r,x1),(y0,y1)),
+                 ((x-r+1,x+r-1),(y0,y-r)), ((x-r+1,x+r-1),(y+r,y1))]
+                    .into_iter().filter_map(|(xs,ys)| slide(xs,ys))
                     .max_by(|a,b| a.0.total_cmp(&b.0))
             } else {
-                slide_patch(thp, &patch, (0,w), (0,h), step, polarity)
+                slide((x0,x1),(y0,y1))
             }
-        });
+        };
+        let res = if source == TerrainSource::Luminance && t.id != OVERVIEW_ID {
+            minimap_context(route_idx).and_then(|terrain| scan(terrain, &patch, HUD_MARGIN))
+        } else {
+            let patch = high_pass(&patch, r);
+            with_template_hp(route_idx, r, source, |terrain| scan(terrain, &patch, 0))
+        };
         if let Some((score, signed, ox, oy)) = res {
             let mut candidate = MiniLock {
                 source, route_idx, span_x: span, score, signed,
