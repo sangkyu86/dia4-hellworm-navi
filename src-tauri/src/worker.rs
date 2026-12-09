@@ -181,6 +181,7 @@ struct TabSelection {
     automatic: Option<usize>,
     player: Option<((f32, f32), Instant)>,
     verified_tab: Option<Instant>,
+    terrain: Option<Arc<automatch::tab_terrain::TabTerrain>>,
 }
 
 impl TabSelection {
@@ -191,7 +192,8 @@ impl TabSelection {
             self.candidates = routes_at(point);
             self.automatic = match self.candidates.as_slice() {
                 [only] => Some(*only),
-                _ => None,
+                routes if routes.contains(&route) => Some(route),
+                routes => preferred.filter(|id| routes.contains(id)),
             };
         } else if self.player.is_none() {
             // Tab can display a regional route even when the player arrow is off-screen.
@@ -209,7 +211,10 @@ impl TabSelection {
     }
 
     fn hud_routes(&self, manual: Option<usize>) -> Vec<usize> {
-        manual.or(self.automatic).map(|i| vec![i]).unwrap_or_else(|| self.candidates.clone())
+        // A manual route controls drawing. Localize on the player's terrain when
+        // the Tab player is known to be outside the manually selected region.
+        let local_manual = manual.filter(|i| self.player.is_none() || self.candidates.contains(i));
+        local_manual.or(self.automatic).map(|i| vec![i]).unwrap_or_else(|| self.candidates.clone())
     }
 }
 
@@ -268,6 +273,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             selection.player = None;
             selection.candidates.clear();
             selection.verified_tab = None;
+            selection.terrain = None;
             map_open = false;
             last_marker_scan = long_ago;
             world.leave(false);
@@ -387,13 +393,23 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                 if dungeon.hidden {
                     selection = TabSelection::default();
                 } else if verified && confidence >= WORLD_ACCEPT {
-                    if last_marker_scan.elapsed() >= Duration::from_millis(250) {
+                    let marker_scan_due = last_marker_scan.elapsed() >= Duration::from_millis(250);
+                    if marker_scan_due {
                         marker = crate::vision::tab_player_marker(&frame);
                         last_marker_scan = Instant::now();
                     }
                     let point = marker.and_then(|p| l.player_in_sanctuary(p, screen_aspect));
                     let preferred = cfg.preferred_route_id.as_deref().and_then(automatch::route_index);
+
                     selection.observe(l.route_idx, preferred, point, Instant::now());
+                    let target = selection.hud_routes(pin).first().copied();
+                    if let Some(id) = target {
+                        if selection.terrain.as_ref().is_none_or(|t| !t.same_view(l, id)) {
+                            selection.terrain = automatch::tab_terrain::TabTerrain::capture(&frame, l, id).map(Arc::new);
+                        }
+                    } else {
+                        selection.terrain = None;
+                    }
                 }
                 ev.world_map = Some(AutoWorldMatch {
                     player_on_map: marker,
@@ -419,7 +435,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             mini = None;
             selection = TabSelection::default();
         } else if let Some(rect) = tracked_rect {
-            if pin.or(selection.automatic).is_some() || !selection.candidates.is_empty() {
+            if mini.is_some() || !selection.hud_routes(pin).is_empty() {
                 let roi = crate::vision::pixel_rect(win.width as u32, win.height as u32, &rect);
                 if tracker_roi != Some(roi) {
                     mini = None;
@@ -433,16 +449,18 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                 };
                 let tracker = mini.get_or_insert_with(|| {
                     Session::new(&corrections, selection.hud_routes(pin), selection.player)
+                        .with_tab_terrain(selection.terrain.clone())
                 });
                 if let Some((m, source)) = tracker.locate(&patch, &corrections) {
-                    let idx = m.route_idx;
+                    let idx = pin.unwrap_or(m.route_idx);
+                    let (cx, cy, sx, sy) = m.view_on_route(idx);
                     if pin.is_none() { selection.automatic = Some(idx); }
                     ev.best_minimap_score = m.score;
                     ev.minimap = Some(AutoMiniMatch {
                         route_id: automatch::templates()[idx].id.clone(),
-                        confidence: m.score, player_x: m.cx, player_y: m.cy, minimap_rect: rect,
-                        view_span_x: m.span_x * roi.2 as f32 / side as f32,
-                        view_span_y: m.span_y() * roi.3 as f32 / side as f32,
+                        confidence: m.score, player_x: cx, player_y: cy, minimap_rect: rect,
+                        view_span_x: sx * roi.2 as f32 / side as f32,
+                        view_span_y: sy * roi.3 as f32 / side as f32,
                     });
                     ev.status = if tracker.stationary() {
                         "미니맵 현재 위치 확인됨".into()
@@ -541,6 +559,20 @@ mod dungeon_tests {
         tab.observe(region, None, Some((-1., -1.)), now);
         tab.observe(region, None, None, now);
         assert!(tab.hud_routes(None).is_empty());
+    }
+
+    #[test]
+    fn overlapping_skovos_routes_keep_the_region_verified_on_tab() {
+        let east = automatch::route_index("skovos-east").unwrap();
+        let west = automatch::route_index("skovos-west").unwrap();
+        let distant = automatch::route_index("nahantu-kurast").unwrap();
+        let mut tab = TabSelection::default();
+        tab.observe(east, Some(west), Some((0.14524767, 0.8014047)), Instant::now());
+        assert!(tab.candidates.contains(&west));
+        assert_eq!(tab.candidates.first(), Some(&east));
+        assert_eq!(tab.hud_routes(None), [east]);
+        assert_eq!(tab.hud_routes(Some(west)), [west]);
+        assert_eq!(tab.hud_routes(Some(distant)), [east]);
     }
 
     #[test]

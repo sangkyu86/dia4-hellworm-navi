@@ -50,6 +50,12 @@ fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() 
         }
     );
     assert!(Scene::from_event(&atlas, &event, 0, Some(1), &opts, false, true).is_none());
+    assert_eq!(
+        Scene::from_event(&atlas, &event, 1, Some(0), &opts, false, true)
+            .unwrap()
+            .selected,
+        0
+    );
     event.minimap = None;
     assert!(scene(&event).is_none());
     event.screen_state = "world_map".into();
@@ -129,7 +135,8 @@ fn every_embedded_preview_and_its_route_render_without_external_codecs() {
             assert!(
                 vertices.any(|v| v.x == visit.x && v.y == visit.y),
                 "{} visit {} is missing or out of order on the path",
-                route.id, index + 1
+                route.id,
+                index + 1
             );
         }
     }
@@ -220,6 +227,36 @@ fn hud_surface_is_transparent_outside_route_and_shows_return_arrow() {
                 .filter(|(_, v)| **v == GOLD)
                 .all(|(i, _)| (i % 240).abs_diff(120).max((i / 240).abs_diff(120)) > 85));
         }
+    }
+}
+
+// Two independently registered Tab zoom levels from Tyrael's Encampment.
+#[test]
+fn skovos_east_camp_shows_the_route_inside_the_minimap() {
+    let _drawing = DrawingSystem::start().unwrap();
+    let atlas = Atlas::load().unwrap();
+    let route = &atlas.routes[atlas.index("skovos-east").unwrap()];
+    let canvas = Canvas::new(240, 240).unwrap();
+    for (x, y, span) in [(0.40028, 0.22814, 0.06334), (0.39763, 0.23126, 0.06413)] {
+        let sx = span * 1.365;
+        let sy = span * route.aspect_ratio;
+        let frame = rect(
+            120. - 240. * x / sx,
+            120. - 240. * y / sy,
+            240. / sx,
+            240. / sy,
+        );
+        assert!(path(route, frame)
+            .windows(2)
+            .any(|s| intersects_hud(s[0], s[1])));
+        canvas.begin(1., 1., 0., 0.).unwrap();
+        canvas.clip_minimap().unwrap();
+        mini(&canvas, route, frame);
+        assert!(canvas
+            .pixels()
+            .iter()
+            .enumerate()
+            .any(|(i, v)| *v == GOLD && (i % 240).abs_diff(120).max((i / 240).abs_diff(120)) < 80));
     }
 }
 

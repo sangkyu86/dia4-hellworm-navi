@@ -62,13 +62,10 @@ impl Scene {
             return None;
         }
         let (w, h) = (win.width as f32, win.height as f32);
-        let (frame, art) = if win.found && e.screen_state == "in_game" {
+        let (frame, art, selected) = if win.found && e.screen_state == "in_game" {
             let m = e.minimap.as_ref()?;
-            if pin != atlas.index(&m.route_id)
-                || pin.is_none()
-                || m.view_span_x <= 0.
-                || m.view_span_y <= 0.
-            {
+            let route = atlas.index(&m.route_id)?;
+            if pin != Some(route) || m.view_span_x <= 0. || m.view_span_y <= 0. {
                 return None;
             }
             (
@@ -79,6 +76,7 @@ impl Scene {
                     sx: m.view_span_x,
                     sy: m.view_span_y,
                 },
+                route,
             )
         } else {
             let target = if opt.sanctuary {
@@ -111,6 +109,7 @@ impl Scene {
                     all: opt.sanctuary,
                     preview: !win.found,
                 },
+                selected,
             )
         };
         if ![frame.x, frame.y, frame.width, frame.height]

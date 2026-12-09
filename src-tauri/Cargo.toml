@@ -1,6 +1,6 @@
 [package]
 name = "dia4-overlay"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-intrusion Diablo IV Hellworm Farming Route & Spawn Overlay"
 authors = ["dia4-tools"]
 edition = "2021"

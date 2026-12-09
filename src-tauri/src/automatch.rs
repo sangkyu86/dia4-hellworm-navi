@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "minimap_session.rs"]
 pub mod session;
+#[path = "tab_terrain.rs"]
+pub mod tab_terrain;
 
 fn unpack_template(bytes: &[u8]) -> Vec<u8> {
     use std::io::Read;
@@ -888,6 +890,16 @@ impl MiniLock {
         let t = &templates()[self.route_idx];
         // Minimap is square in pixels: covers span_x*W cells horizontally = same cell count vertically
         self.span_x * t.w as f32 / t.h as f32
+    }
+    /// Express the same player and square HUD footprint in another route's coordinates.
+    pub fn view_on_route(&self, target: usize) -> (f32, f32, f32, f32) {
+        if target == self.route_idx {
+            return (self.cx, self.cy, self.span_x, self.span_y());
+        }
+        let [x, y, w, h] = templates()[self.route_idx].bounds;
+        let [tx, ty, tw, th] = templates()[target].bounds;
+        ((x - tx + self.cx * w) / tw, (y - ty + self.cy * h) / th,
+            self.span_x * w / tw, self.span_y() * h / th)
     }
     /// Minimap width expressed as a fraction of the whole Sanctuary width (shared across routes)
     pub fn sanctuary_span(&self) -> f32 {

@@ -9,7 +9,7 @@ mod landmarks;
 use landmarks::Landmarks;
 
 pub fn routes_at((x, y): (f32, f32)) -> Vec<usize> {
-    templates()
+    let mut routes: Vec<_> = templates()
         .iter()
         .enumerate()
         .filter_map(|(i, t)| {
@@ -20,19 +20,29 @@ pub fn routes_at((x, y): (f32, f32)) -> Vec<usize> {
                 && (-0.08..=1.08).contains(&((y - top) / h)))
             .then_some(i)
         })
-        .collect()
+        .collect();
+    // When the overview does not select a specific overlapping region, use the
+    // nearest circuit to the Tab marker as the first reference for HUD matching.
+    let distance = |i: usize| {
+        let t = &templates()[i];
+        let [u, v, w, h] = t.bounds;
+        path_distance(i, ((x - u) / w, (y - v) / h, 1. / w, t.aspect / w))
+    };
+    routes.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+    routes
 }
 
 fn route_distance(pose: &MiniLock) -> f32 {
-    let path = &templates()[pose.route_idx].path;
+    path_distance(pose.route_idx, pose.view_on_route(pose.route_idx))
+}
+
+fn path_distance(route: usize, (cx, cy, sx, sy): (f32, f32, f32, f32)) -> f32 {
+    let path = &templates()[route].path;
     path.iter()
         .zip(path.iter().cycle().skip(1))
         .map(|(a, b)| {
-            let (x, y) = (
-                (pose.cx - a.0) / pose.span_x,
-                (pose.cy - a.1) / pose.span_y(),
-            );
-            let (dx, dy) = ((b.0 - a.0) / pose.span_x, (b.1 - a.1) / pose.span_y());
+            let (x, y) = ((cx - a.0) / sx, (cy - a.1) / sy);
+            let (dx, dy) = ((b.0 - a.0) / sx, (b.1 - a.1) / sy);
             let t = ((x * dx + y * dy) / (dx * dx + dy * dy).max(1e-10)).clamp(0., 1.);
             (x - t * dx).hypot(y - t * dy)
         })
@@ -71,7 +81,8 @@ struct Request {
     predicted: Option<MiniLock>,
     frame: RgbaImage,
     captured: Instant,
-    reply: Sender<Option<(MiniLock, Instant)>>,
+    tab: Option<Arc<tab_terrain::TabTerrain>>,
+    reply: Sender<Option<(MiniLock, Instant, bool)>>,
 }
 
 struct Candidate {
@@ -91,20 +102,35 @@ impl Candidate {
         let local = predicted
             .and_then(|p| track_minimap(frame, p, p.signed.signum() as i8))
             .filter(|p| p.score >= 0.60);
+        let near_position = |p: &MiniLock, radius: f32| {
+            let [x, y, w, h] = templates()[p.route_idx].bounds;
+            let near = |cx: f32, cy: f32| {
+                ((p.cx - cx) / p.span_x).hypot((p.cy - cy) / p.span_y()) < radius
+            };
+            predicted.map_or_else(
+                || {
+                    job.seed
+                        .is_some_and(|(u, v)| near((u - x) / w, (v - y) / h))
+                },
+                |old| near(old.cx, old.cy),
+            )
+        };
         let recalled = || {
-            self.landmarks.recall(frame).filter(|p| {
-                let [x, y, w, h] = templates()[p.route_idx].bounds;
-                predicted.is_some()
-                    || job.seed.is_none_or(|(u, v)| {
-                        (((u - x) / w - p.cx) / p.span_x).hypot(((v - y) / h - p.cy) / p.span_y())
-                            < 0.35
-                    })
-            })
+            self.landmarks
+                .recall(frame)
+                .filter(|p| (predicted.is_none() && job.seed.is_none()) || near_position(p, 0.35))
         };
         local.or_else(recalled).or_else(|| {
-            self.tracker
-                .locate(frame)
-                .and_then(|(p, source)| matches!(source, MiniSource::Absolute).then_some(p))
+            // A cold atlas match alone can select a distant Helltide lookalike.
+            // With a Tab reference, require agreement with a known position.
+            if job.tab.is_some() && predicted.is_none() && job.seed.is_none() {
+                return None;
+            }
+            self.tracker.locate(frame).and_then(|(p, source)| {
+                (matches!(source, MiniSource::Absolute)
+                    && (job.tab.is_none() || near_position(&p, 0.45)))
+                .then_some(p)
+            })
         })
     }
 
@@ -181,7 +207,8 @@ impl Corrections {
                                 }
                                 Candidate {
                                     tracker,
-                                    landmarks: route_landmarks.remove(&route)
+                                    landmarks: route_landmarks
+                                        .remove(&route)
                                         .unwrap_or_else(|| Landmarks::load(&cache, route)),
                                     trusted: 0,
                                     trusted_pose: None,
@@ -189,6 +216,15 @@ impl Corrections {
                             })
                             .collect();
                         active = job.generation;
+                    }
+                    if let Some(tab) = &job.tab {
+                        if job.routes.contains(&tab.route) {
+                            let matched = tab.locate(&job.frame, job.predicted.as_ref(), job.seed);
+                            if let Some(p) = matched {
+                                let _ = job.reply.send(Some((p, job.captured, true)));
+                                continue;
+                            }
+                        }
                     }
                     let mut matches = Vec::new();
                     for c in &mut candidates {
@@ -207,7 +243,7 @@ impl Corrections {
                     }
                     if job
                         .reply
-                        .send(pose.clone().map(|p| (p, job.captured)))
+                        .send(pose.clone().map(|p| (p, job.captured, false)))
                         .is_err()
                     {
                         continue;
@@ -303,7 +339,8 @@ pub struct Session {
     id: u64,
     routes: Vec<usize>,
     seed: Option<((f32, f32), Instant)>,
-    pending: Option<Receiver<Option<(MiniLock, Instant)>>>,
+    tab: Option<Arc<tab_terrain::TabTerrain>>,
+    pending: Option<Receiver<Option<(MiniLock, Instant, bool)>>>,
     submitted: Option<Instant>,
     pose: Option<(MiniLock, Instant)>,
     reference: Option<(Grid, Instant)>,
@@ -333,6 +370,7 @@ impl Session {
             id: service.generation.fetch_add(1, Ordering::AcqRel) + 1,
             routes,
             seed,
+            tab: None,
             pending: None,
             submitted: None,
             pose: None,
@@ -340,6 +378,11 @@ impl Session {
             signature: None,
             last_change: Instant::now(),
         }
+    }
+
+    pub fn with_tab_terrain(mut self, terrain: Option<Arc<tab_terrain::TabTerrain>>) -> Self {
+        self.tab = terrain;
+        self
     }
 
     pub fn stationary(&self) -> bool {
@@ -421,13 +464,15 @@ impl Session {
         if source.is_none() && self.pose.is_some() {
             // A lost visual anchor can also mean a portal or an unobserved loading
             // frame. Discard every correction and Tab seed from the old scene.
+            let tab = self.tab.take();
             *self = Self::new(service, self.routes.clone(), None);
+            self.tab = tab;
         }
         if let Some(received) = self.pending.as_ref().map(|r| r.try_recv()) {
             if !matches!(received, Err(mpsc::TryRecvError::Empty)) {
                 self.pending = None;
             }
-            if let Ok(Some((candidate, captured))) = received {
+            if let Ok(Some((candidate, captured, from_tab))) = received {
                 // Project the asynchronous measurement onto this exact HUD frame.
                 // A capture from before a teleport must also pass fresh terrain verification.
                 let hint = self.pose.as_ref().map(|(p, _)| p).filter(|p| {
@@ -442,19 +487,20 @@ impl Session {
                     ..candidate
                 };
                 if captured.elapsed() < Duration::from_secs(2) {
-                    if let Some(lock) =
-                        mini_local(frame, &center, 4, &[1.], center.signed.signum() as i8).filter(
-                            |p| {
-                                p.score >= 0.55
-                                    && (!matches!(source, Some(MiniSource::Motion))
-                                        || self.pose.as_ref().is_none_or(|(old, _)| {
-                                            ((p.cx - old.cx) / old.span_x)
-                                                .hypot((p.cy - old.cy) / old.span_y())
-                                                < 0.20
-                                        }))
-                            },
-                        )
-                    {
+                    let measured = if from_tab {
+                        self.tab.as_ref().and_then(|tab| tab.verify(frame, &center))
+                    } else {
+                        mini_local(frame, &center, 4, &[1.], center.signed.signum() as i8)
+                    };
+                    if let Some(lock) = measured.filter(|p| {
+                        p.score >= 0.55
+                            && (!matches!(source, Some(MiniSource::Motion))
+                                || self.pose.as_ref().is_none_or(|(old, _)| {
+                                    ((p.cx - old.cx) / old.span_x)
+                                        .hypot((p.cy - old.cy) / old.span_y())
+                                        < 0.20
+                                }))
+                    }) {
                         // A correction can quantize to the same map cell for several
                         // frames. Keep the motion keyframe so a slow departure from
                         // that cell continues to accumulate displacement.
@@ -473,12 +519,17 @@ impl Session {
                 }
             }
         }
-        let interval = Duration::from_millis(if self.pose.is_some() { 100 } else { 45 });
+        let interval = Duration::from_millis(match (&self.pose, &self.tab) {
+            (Some(_), _) => 100,
+            (None, Some(_)) => 250,
+            (None, None) => 45,
+        });
         if self.pending.is_none() && self.submitted.is_none_or(|t| t.elapsed() >= interval) {
             let (reply, receiver) = mpsc::channel();
             let job = Request {
                 generation: self.id,
                 routes: self.routes.clone(),
+                tab: self.tab.clone(),
                 seed: self
                     .seed
                     .filter(|(_, t)| t.elapsed() < Duration::from_secs(3))
@@ -587,6 +638,7 @@ mod tests {
         };
         let (reply, _) = mpsc::channel();
         let mut job = Request {
+            tab: None,
             generation: 1,
             routes: vec![route],
             seed: None,
@@ -639,8 +691,13 @@ mod tests {
         let mut session = Session::new(&service, vec![expected.route_idx], None);
         let deadline = Instant::now() + Duration::from_secs(4);
         let pose = loop {
-            if let Some((pose, _)) = session.locate(&frame, &service) { break pose; }
-            assert!(Instant::now() < deadline, "no HUD match at the edge of the selected route");
+            if let Some((pose, _)) = session.locate(&frame, &service) {
+                break pose;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no HUD match at the edge of the selected route"
+            );
             std::thread::sleep(Duration::from_millis(15));
         };
         assert_eq!(pose.route_idx, expected.route_idx);
@@ -680,7 +737,7 @@ mod tests {
         ));
         session.pose = Some((pose.clone(), now));
         let (send, recv) = mpsc::channel();
-        send.send(Some((pose, now))).unwrap();
+        send.send(Some((pose, now, false))).unwrap();
         session.pending = Some(recv);
         assert!(session.locate(&frame, &service).is_none());
         assert_ne!(session.id, original);
@@ -701,7 +758,7 @@ mod tests {
         let id = session.id;
         drop(previous);
         assert_eq!(service.generation.load(Ordering::Acquire), id);
-        send.send(Some((pose, Instant::now()))).unwrap();
+        send.send(Some((pose, Instant::now(), false))).unwrap();
         session.pending = Some(recv);
         assert!(session
             .locate(&RgbaImage::new(120, 120), &service)
