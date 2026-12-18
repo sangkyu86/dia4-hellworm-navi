@@ -2,7 +2,7 @@
 //!
 //! Track moving terrain at 60 Hz and probe screen transitions on a separate cadence.
 
-use crate::automatch::{self, session::{routes_at, Corrections, Session}, MiniSource, WORLD_ACCEPT};
+use crate::automatch::{self, session::{routes_at, Corrections, Session}, WORLD_ACCEPT};
 use crate::overlay::{find_diablo_window, primary_screen_rect, WindowRectInfo};
 use crate::vision::{capture_screen_roi, classify_from_image, minimap_rect_from_frame, NormRect};
 use serde::{Deserialize, Serialize};
@@ -464,7 +464,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     Session::new(&corrections, selection.hud_routes(pin), selection.player)
                         .with_tab_terrain(selection.terrain.clone())
                 });
-                if let Some((m, source)) = tracker.locate(&patch, &corrections) {
+                if let Some((m, _)) = tracker.locate(&patch, &corrections) {
                     let idx = pin.unwrap_or(m.route_idx);
                     let (cx, cy, sx, sy) = m.view_on_route(idx);
                     if pin.is_none() { selection.automatic = Some(idx); }
@@ -475,15 +475,8 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                         view_span_x: sx * roi.2 as f32 / side as f32,
                         view_span_y: sy * roi.3 as f32 / side as f32,
                     });
-                    ev.status = if tracker.stationary() {
-                        "미니맵 현재 위치 확인됨".into()
-                    } else {
-                        match source {
-                            MiniSource::Absolute => format!("미니맵 현재 위치 추적 ({:.2})", m.score),
-                            MiniSource::Motion => "미니맵 지형 이동 추적 중".into(),
-                            MiniSource::Held => "마지막 위치에서 지형 확인 중".into(),
-                        }
-                    };
+                    // A change of tracking method is not a change in navigation state.
+                    ev.status = "미니맵 경로 안내 중".into();
                 } else {
                     ev.status = "고정 순환로에서 현재 위치 확인 중".into();
                 }

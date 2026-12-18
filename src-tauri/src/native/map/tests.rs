@@ -72,6 +72,9 @@ fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() 
     assert!(scene(&event).is_some());
     event.window.is_foreground = false;
     assert!(scene(&event).is_none());
+    event.window.found = false;
+    event.window.is_foreground = true;
+    assert!(Scene::from_event(&atlas, &event, 0, None, &opts, true, true).is_none());
 }
 
 #[test]
@@ -135,6 +138,58 @@ fn tab_visit_dots_keep_their_pixel_diameter_while_zooming_and_panning() {
                 assert_eq!(ink, first);
             }
         }
+    }
+}
+
+#[test]
+fn off_route_sites_project_to_the_same_pixels_in_both_views() {
+    let _drawing = DrawingSystem::start().unwrap();
+    let atlas = Atlas::load().unwrap();
+    assert_eq!(atlas.hellworm_sites.len(), 756);
+    assert_eq!(
+        atlas
+            .hellworm_sites
+            .iter()
+            .filter(|s| s.route_ids.is_empty())
+            .count(),
+        396
+    );
+    for route in &atlas.routes {
+        let sites: Vec<_> = atlas
+            .hellworm_sites
+            .iter()
+            .filter(|s| s.route_ids.contains(&route.id))
+            .collect();
+        assert_eq!(sites.len(), route.route_points.len());
+        for visit in &route.route_points {
+            let v = visit.at(route.bounds_in_sanctuary);
+            assert!(sites
+                .iter()
+                .any(|site| (site.point.x - v.X).hypot(site.point.y - v.Y) < 0.0004));
+        }
+    }
+    let b = atlas.routes[0].bounds_in_sanctuary;
+    let point = atlas
+        .hellworm_sites
+        .iter()
+        .find(|s| s.route_ids.is_empty())
+        .unwrap()
+        .point;
+    let c = Canvas::new(80, 80).unwrap();
+    let w = 5000.;
+    let h = 4000.;
+    let x = 40. - w * point.x;
+    let y = 40. - h * point.y;
+    for (all, frame) in [
+        (true, rect(x, y, w, h)),
+        (
+            false,
+            rect(x + b.x * w, y + b.y * h, b.width * w, b.height * h),
+        ),
+    ] {
+        c.begin(1., 1., 0., 0.).unwrap();
+        extra_points(&c, &atlas, 0, all, frame);
+        assert_eq!(c.pixels()[40 * 80 + 40], 0xff5eead4);
     }
 }
 

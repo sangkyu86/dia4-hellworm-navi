@@ -33,7 +33,16 @@ pub struct Route {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HellwormSite {
+    #[serde(flatten)]
+    pub point: Point,
+    pub route_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Atlas {
+    pub hellworm_sites: Vec<HellwormSite>,
     pub routes: Vec<Route>,
     pub sanctuary_aspect_ratio: f32,
 }

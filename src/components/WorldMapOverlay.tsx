@@ -1,52 +1,6 @@
 import React, { useMemo } from 'react';
 import { useOverlayStore } from '../store/useOverlayStore';
-import { NormRect, PathVertex, RoutePreset } from '../types/route';
-
-interface ArrowChevron {
-  x: number;
-  y: number;
-  angleDeg: number;
-}
-
-function computeChevrons(
-  vertices: PathVertex[],
-  isLoop: boolean,
-  canvasW: number,
-  canvasH: number,
-  spacingPx = 115
-): ArrowChevron[] {
-  if (vertices.length < 2) return [];
-  const chevrons: ArrowChevron[] = [];
-  const segCount = isLoop ? vertices.length : vertices.length - 1;
-  let carry = spacingPx * 0.45;
-
-  for (let i = 0; i < segCount; i++) {
-    const a = vertices[i];
-    const b = vertices[(i + 1) % vertices.length];
-    const ax = a.x * canvasW;
-    const ay = a.y * canvasH;
-    const bx = b.x * canvasW;
-    const by = b.y * canvasH;
-    const dx = bx - ax;
-    const dy = by - ay;
-    const segLen = Math.hypot(dx, dy);
-    if (segLen < 4) continue;
-    const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
-
-    let dist = carry;
-    while (dist < segLen - 14) {
-      const t = dist / segLen;
-      chevrons.push({
-        x: ax + dx * t,
-        y: ay + dy * t,
-        angleDeg,
-      });
-      dist += spacingPx;
-    }
-    carry = Math.max(18, dist - segLen);
-  }
-  return chevrons;
-}
+import { NormRect, RoutePreset } from '../types/route';
 
 export const WorldMapOverlay: React.FC<{
   liveWorldRect?: NormRect | null;
@@ -63,11 +17,6 @@ export const WorldMapOverlay: React.FC<{
   const svgH = isSanctuaryAll
     ? Math.round(svgW / (dataset.sanctuaryAspectRatio || 1.2234))
     : Math.round(svgW / (activeRoute?.aspectRatio || 1.708));
-
-  const chevrons = useMemo(() => {
-    if (isSanctuaryAll || !activeRoute) return [];
-    return computeChevrons(activeRoute.pathVertices, activeRoute.isLoop, svgW, svgH, 108);
-  }, [isSanctuaryAll, activeRoute, svgW, svgH]);
 
   // Pan and zoom update the outer rectangle. Route geometry stays in SVG coordinates.
   const artwork = useMemo(() => (
@@ -169,37 +118,20 @@ export const WorldMapOverlay: React.FC<{
               </>
             )}
 
-            {/* 3. Directional White Chevrons (>) */}
-            {chevrons.map((ch, idx) => (
-              <g
-                key={idx}
-                transform={`translate(${ch.x}, ${ch.y}) rotate(${ch.angleDeg})`}
-                className="pointer-events-none"
-              >
-                <polyline
-                  points="-5,-5.5 4.5,0 -5,5.5"
-                  fill="none"
-                  stroke="#0B1319"
-                  strokeWidth={4.8}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <polyline
-                  points="-5,-5.5 4.5,0 -5,5.5"
-                  fill="none"
-                  stroke="#FFFFFF"
-                  strokeWidth={2.3}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </g>
-            ))}
-
           </>
         )
       )}
     </svg>
       <svg className="absolute inset-0 w-full h-full overflow-visible" aria-hidden="true">
+        {dataset.hellwormSites.map(({ x, y, routeIds }, i) => {
+          if (isSanctuaryAll ? routeIds.length > 0 : routeIds.includes(activeRoute.id)) return null;
+          const b = !isSanctuaryAll && activeRoute.boundsInSanctuary;
+          const u = b ? (x - b.x) / b.width : x;
+          const v = b ? (y - b.y) / b.height : y;
+          if (!diabloWindow.found && (u < 0 || u > 1 || v < 0 || v > 1)) return null;
+          return <circle key={`site-${i}`} cx={`${100 * u}%`} cy={`${100 * v}%`}
+            r={isSanctuaryAll ? 2.4 : 3.3} fill="#5EEAD4" stroke="#0B1319" strokeWidth={1.4} />;
+        })}
         {!isSanctuaryAll && activeRoute.waypointPos && (
           <svg x={`${100 * activeRoute.waypointPos.x}%`} y={`${100 * activeRoute.waypointPos.y}%`}
             width={20} height={20} overflow="visible">
@@ -221,7 +153,7 @@ export const WorldMapOverlay: React.FC<{
         ))}
       </svg>
     </>
-  ), [activeRoute, chevrons, isSanctuaryAll, routes, selectedRouteId, svgH, svgW]);
+  ), [activeRoute, dataset.hellwormSites, diabloWindow.found, isSanctuaryAll, routes, selectedRouteId, svgH, svgW]);
 
   const bgImageUrl = diabloWindow.found ? null : isSanctuaryAll ? '/maps/sanctuary.avif' : `/maps/${activeRoute.id}.avif`;
   const previewWidth = Math.min(window.innerWidth * 0.83, window.innerHeight * 0.76 * svgW / svgH);

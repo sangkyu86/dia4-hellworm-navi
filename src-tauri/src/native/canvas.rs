@@ -295,6 +295,16 @@ impl Canvas {
         Ok(())
     }
 
+    pub fn copy_to(&self, dc: HDC, x: i32, y: i32) -> io::Result<()> {
+        unsafe {
+            check(gp::GdipFlush(self.g, gp::FlushIntentionSync))?;
+            if BitBlt(dc, x, y, self.w, self.h, self.dc, 0, 0, SRCCOPY) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     pub fn present(&self, hwnd: HWND, b: Bounds) -> io::Result<()> {
         unsafe {
             check(gp::GdipFlush(self.g, gp::FlushIntentionSync))?;

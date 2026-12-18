@@ -83,7 +83,7 @@ mod win_impl {
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
         let mut buf = [0u16; 256];
@@ -108,7 +108,7 @@ mod win_impl {
             let mut title_str = "Diablo IV".to_string();
 
             if let Ok(h) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-                if !h.0.is_null() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+                if !h.0.is_null() && IsWindowVisible(h).as_bool() {
                     target_hwnd = Some(h);
                 }
             }
@@ -129,6 +129,14 @@ mod win_impl {
             }
 
             if let Some(hwnd) = target_hwnd {
+                // A minimized game still owns the session. Do not capture
+                // the desktop or open the standalone map while it is minimized.
+                if IsIconic(hwnd).as_bool() {
+                    return WindowRectInfo {
+                        found: true, is_foreground: false, window_title: title_str,
+                        ..primary_screen_rect()
+                    };
+                }
                 let mut client_rect = RECT::default();
                 if GetClientRect(hwnd, &mut client_rect).is_ok() {
                     let mut top_left = POINT {

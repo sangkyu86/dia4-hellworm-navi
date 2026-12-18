@@ -58,11 +58,11 @@ impl Scene {
         visible: bool,
     ) -> Option<Self> {
         let win = &e.window;
-        if !visible || (!opened && (!win.found || !win.is_foreground)) {
+        if !visible || !win.found || (!opened && !win.is_foreground) {
             return None;
         }
         let (w, h) = (win.width as f32, win.height as f32);
-        let (frame, art, selected) = if win.found && e.screen_state == "in_game" {
+        let (frame, art, selected) = if e.screen_state == "in_game" {
             let m = e.minimap.as_ref()?;
             let route = atlas.index(&m.route_id)?;
             if pin != Some(route) || m.view_span_x <= 0. || m.view_span_y <= 0. {
@@ -84,20 +84,7 @@ impl Scene {
             } else {
                 &atlas.routes[selected].id
             };
-            let f = if !win.found {
-                let aspect = if opt.sanctuary {
-                    atlas.sanctuary_aspect_ratio
-                } else {
-                    atlas.routes[selected].aspect_ratio
-                };
-                let pw = (w * 0.83).min(h * 0.76 * aspect);
-                rect(
-                    (1. - pw / w) * 0.5,
-                    (1. - pw / aspect / h) * 0.5,
-                    pw / w,
-                    pw / aspect / h,
-                )
-            } else if e.screen_state == "world_map" {
+            let f = if e.screen_state == "world_map" {
                 atlas.frame(e.world_map.as_ref()?, target)?
             } else {
                 return None;
@@ -107,7 +94,7 @@ impl Scene {
                 Artwork::World {
                     frame: f,
                     all: opt.sanctuary,
-                    preview: !win.found,
+                    preview: false,
                 },
                 selected,
             )
@@ -121,11 +108,14 @@ impl Scene {
             return None;
         }
         // Keep the full fixed-size dot at a map edge, clipped to the game client.
-        let pad = if matches!(art, Artwork::World { .. }) { 7. } else { 0. };
-        let x = (frame.x * w - pad).floor().clamp(0., w) as i32;
-        let y = (frame.y * h - pad).floor().clamp(0., h) as i32;
-        let right = ((frame.x + frame.width) * w + pad).ceil().clamp(0., w) as i32;
-        let bottom = ((frame.y + frame.height) * h + pad).ceil().clamp(0., h) as i32;
+        let (extent, pad) = match art {
+            Artwork::World { all, .. } => (sanctuary_frame(atlas, selected, all, frame), 10.),
+            Artwork::Mini { .. } => (frame, 0.),
+        };
+        let x = (extent.x * w - pad).floor().clamp(0., w) as i32;
+        let y = (extent.y * h - pad).floor().clamp(0., h) as i32;
+        let right = ((extent.x + extent.width) * w + pad).ceil().clamp(0., w) as i32;
+        let bottom = ((extent.y + extent.height) * h + pad).ceil().clamp(0., h) as i32;
         if right <= x || bottom <= y {
             return None;
         }
@@ -173,6 +163,49 @@ impl Renderer {
             self.last = None;
             return Ok(());
         };
+        self.render(atlas, &s)?;
+        self.surface.as_ref().unwrap().present(hwnd, s.bounds)?;
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.last = Some(s);
+        Ok(())
+    }
+
+    pub fn paint_desktop(
+        &mut self,
+        dc: windows_sys::Win32::Graphics::Gdi::HDC,
+        atlas: &Atlas,
+        selected: usize,
+        all: bool,
+        width: i32,
+        height: i32,
+    ) -> io::Result<()> {
+        if width <= 0 || height <= 0 {
+            return Ok(());
+        }
+        let (w, h) = (width, height);
+        let bounds = Bounds { x: 0, y: 0, w, h };
+        let scene = Scene {
+            bounds,
+            selected,
+            art: Artwork::World {
+                frame: rect(0., 0., w as f32, h as f32),
+                all,
+                preview: true,
+            },
+        };
+        if self.last.as_ref() != Some(&scene) {
+            self.render(atlas, &scene)?;
+            self.last = Some(scene);
+        }
+        self.surface
+            .as_ref()
+            .unwrap()
+            .copy_to(dc, bounds.x, bounds.y)
+    }
+
+    fn render(&mut self, atlas: &Atlas, s: &Scene) -> io::Result<()> {
         let b = s.bounds;
         if !self
             .surface
@@ -208,6 +241,7 @@ impl Renderer {
                 }
                 world(c, atlas, s.selected, all, h);
                 c.screen_coordinates()?;
+                extra_points(c, atlas, s.selected, all, frame);
                 world_points(c, atlas, s.selected, all, frame);
             }
             Artwork::Mini { x, y, sx, sy } => {
@@ -225,11 +259,6 @@ impl Renderer {
                 );
             }
         }
-        c.present(hwnd, b)?;
-        unsafe {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        self.last = Some(s);
         Ok(())
     }
 }
@@ -277,31 +306,34 @@ fn world(c: &Canvas, atlas: &Atlas, selected: usize, all: bool, h: f32) {
     let r = &atlas.routes[selected];
     let pts = path(r, full);
     outlined(c, &pts, 8.5, 4.6, GOLD);
-    let mut carry = 108. * 0.45;
-    for segment in pts.windows(2) {
-        let (a, b) = (segment[0], segment[1]);
-        let (vx, vy) = (b.X - a.X, b.Y - a.Y);
-        let len = vx.hypot(vy);
-        if len < 4. {
+}
+
+fn sanctuary_frame(atlas: &Atlas, selected: usize, all: bool, frame: NormRect) -> NormRect {
+    if all {
+        return frame;
+    }
+    let b = atlas.routes[selected].bounds_in_sanctuary;
+    let w = frame.width / b.width;
+    let h = frame.height / b.height;
+    rect(frame.x - b.x * w, frame.y - b.y * h, w, h)
+}
+
+fn extra_points(c: &Canvas, atlas: &Atlas, selected: usize, all: bool, frame: NormRect) {
+    let full = sanctuary_frame(atlas, selected, all, frame);
+    let route = &atlas.routes[selected].id;
+    for site in &atlas.hellworm_sites {
+        let on_route = if all {
+            !site.route_ids.is_empty()
+        } else {
+            site.route_ids.contains(route)
+        };
+        if on_route {
             continue;
         }
-        let (dx, dy) = (vx / len, vy / len);
-        while carry < len - 14. {
-            let q = p(a.X + dx * carry, a.Y + dy * carry);
-            outlined(
-                c,
-                &[
-                    oriented(q, dx, dy, -5., -5.5),
-                    oriented(q, dx, dy, 4.5, 0.),
-                    oriented(q, dx, dy, -5., 5.5),
-                ],
-                4.8,
-                2.3,
-                WHITE,
-            );
-            carry += 108.;
+        let q = site.point.at(full);
+        if q.X >= -5. && q.Y >= -5. && q.X < c.w as f32 + 5. && q.Y < c.h as f32 + 5. {
+            c.dot(q, if all { 2.4 } else { 3.3 }, 0xff5eead4, EDGE, 1.4);
         }
-        carry = (carry - len).max(18.);
     }
 }
 

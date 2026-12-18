@@ -59,7 +59,7 @@ export function ToolbarView({ routeName, status, isLocked, pickers, choice, rout
               <button type="button" onClick={() => { exitDialog.current?.close(); onExit(); }} className="rounded bg-red-800 px-3 py-1.5 text-white hover:bg-red-700">종료</button>
             </div>
           </dialog>
-          <footer className="mt-2 text-center text-slate-400">제작. sangkyu86</footer>
+          <footer className="mt-2 text-center text-slate-400 select-text">배틀태그 : chl39#3379   ·   문의: sangkyu86@gmail.com</footer>
         </div>
       )}
     </aside>

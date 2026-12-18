@@ -36,6 +36,8 @@ export interface RoutePreset {
 export interface SanctuaryDataset {
   version: number;
   routeSource: string;
+  siteSource: string;
+  hellwormSites: (PathVertex & { routeIds: string[] })[];
   mapSource: string;
   tileVersion: string;
   boundsInD4Guides: NormRect;

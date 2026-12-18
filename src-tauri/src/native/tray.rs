@@ -121,7 +121,7 @@ pub(super) unsafe fn context_menu(hwnd: HWND, anchor: LPARAM, visible: bool) -> 
         .all(|(id, label)| AppendMenuW(menu, MF_STRING, id as usize, label) != 0)
     {
         let pos = menu_anchor(hwnd, anchor);
-        SetForegroundWindow(hwnd);
+        SetForegroundWindow(GetAncestor(hwnd, GA_ROOT));
         command = TrackPopupMenuEx(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA,

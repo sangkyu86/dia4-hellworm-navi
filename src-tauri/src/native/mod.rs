@@ -1,5 +1,6 @@
 mod canvas;
 mod data;
+mod desktop;
 mod instance;
 mod map;
 mod panel;
@@ -95,11 +96,12 @@ fn window(
 }
 
 struct Interface {
-    atlas: Atlas,
+    atlas: std::rc::Rc<Atlas>,
     opts: Options,
     renderer: Renderer,
     layer: HWND,
     panel: Panel,
+    desktop: desktop::Desktop,
     shared: Arc<WorkerShared>,
     event: AutoVisionEvent,
     selected: usize,
@@ -133,6 +135,9 @@ impl Interface {
         if !self.visible {
             return;
         }
+        if self.event.window.found != e.window.found {
+            self.open = !e.window.found;
+        }
         self.event = e;
         let choice = self.pin().or_else(|| {
             self.event
@@ -154,6 +159,15 @@ impl Interface {
         } else {
             self.preview_route
         };
+        let standalone = !win.found;
+        self.panel.set_host(
+            if standalone {
+                self.desktop.hwnd
+            } else {
+                self.layer
+            },
+            standalone,
+        )?;
         let scene = Scene::from_event(
             &self.atlas,
             e,
@@ -164,12 +178,15 @@ impl Interface {
             self.visible,
         );
         self.renderer.update(self.layer, &self.atlas, scene)?;
-        let status = if e.world_map.is_some() && pin.is_none() && win.found {
+        let status = if standalone {
+            "지도 미리보기"
+        } else if e.world_map.is_some() && pin.is_none() && win.found {
             "현재 위치의 순환로 확인 중"
         } else {
             &e.status
         };
         let mut text = pin
+            .filter(|_| !standalone)
             .map(|i| format!("{}  ·  ", self.atlas.routes[i].name))
             .unwrap_or_default();
         text.push_str(if self.settings_warning {
@@ -177,11 +194,15 @@ impl Interface {
         } else {
             status
         });
-        let area = Bounds {
-            x: win.x,
-            y: win.y,
-            w: win.width,
-            h: win.height,
+        let area = if standalone {
+            self.desktop.area()
+        } else {
+            Bounds {
+                x: win.x,
+                y: win.y,
+                w: win.width,
+                h: win.height,
+            }
         };
         let choice = if win.found {
             self.manual.map(|i| i + 1).unwrap_or(0)
@@ -190,12 +211,18 @@ impl Interface {
         };
         self.panel.update(
             area,
-            self.visible && (self.open || (win.found && win.is_foreground)),
+            self.visible && (standalone || self.open || win.is_foreground),
             self.open,
             !win.found || e.screen_state == "world_map",
             &text,
             choice,
             &self.opts,
+        );
+        self.desktop.update(
+            standalone && self.visible,
+            selected,
+            self.opts.sanctuary,
+            self.panel.height(),
         );
         Ok(())
     }
@@ -207,7 +234,7 @@ impl Interface {
         self.draw()
     }
     fn set_panel_open(&mut self, open: bool) -> io::Result<()> {
-        if self.open && !open {
+        if self.event.window.found && self.open && !open {
             // Clear constant-alpha mode before UpdateLayeredWindow resumes.
             // apply_overlay_flags below restores layering and capture exclusion.
             unsafe {
@@ -219,17 +246,26 @@ impl Interface {
                 );
             }
         }
+        if open && !self.event.window.found {
+            unsafe {
+                if IsIconic(self.desktop.hwnd) != 0 {
+                    ShowWindow(self.desktop.hwnd, SW_RESTORE);
+                }
+            }
+        }
         self.open = open;
         if self.open && !self.visible {
             self.visible = true;
             self.config();
         }
-        overlay::apply_overlay_flags(self.panel.hwnd as isize, !self.open, true)
-            .map_err(io::Error::other)?;
+        if self.event.window.found {
+            overlay::apply_overlay_flags(self.panel.hwnd as isize, !self.open, true)
+                .map_err(io::Error::other)?;
+        }
         self.draw()?;
         if self.open {
             unsafe {
-                SetForegroundWindow(self.panel.hwnd);
+                SetForegroundWindow(GetAncestor(self.panel.hwnd, GA_ROOT));
                 self.panel.focus();
             }
         }
@@ -250,9 +286,7 @@ impl Interface {
             panel::CLOSE if self.open => self.set_panel_open(false)?,
             panel::HIDE => self.toggle_visible()?,
             panel::ASK_EXIT => {
-                if !self.open || !self.visible {
-                    self.set_panel_open(true)?;
-                }
+                self.set_panel_open(true)?;
                 self.panel.ask_exit();
                 self.draw()?;
             }
@@ -302,7 +336,7 @@ pub fn run() -> io::Result<()> {
         return Ok(());
     };
     let _graphics = DrawingSystem::start()?;
-    let atlas = Atlas::load()?;
+    let atlas = std::rc::Rc::new(Atlas::load()?);
     unsafe {
         register(MAP_CLASS, Some(DefWindowProcW), null_mut())?;
         register("Dia4NativePanel", Some(panel::proc), null_mut())?;
@@ -317,6 +351,7 @@ pub fn run() -> io::Result<()> {
         overlay::apply_overlay_flags(layer as isize, true, true).map_err(io::Error::other)?;
         let panel = Panel::new(layer, &atlas)?;
         let hwnd = panel.hwnd;
+        let desktop = desktop::Desktop::new(hwnd, atlas.clone())?;
         let f8 = RegisterHotKey(hwnd, 8, MOD_NOREPEAT, VK_F8 as u32) != 0;
         let f9 = RegisterHotKey(hwnd, 9, MOD_NOREPEAT, VK_F9 as u32) != 0;
         overlay::apply_overlay_flags(hwnd as isize, f9, true).map_err(io::Error::other)?;
@@ -341,12 +376,13 @@ pub fn run() -> io::Result<()> {
             renderer: Renderer::default(),
             layer,
             panel,
+            desktop,
             shared: shared.clone(),
+            open: !event.window.found || !f9,
             event,
             selected: 0,
             manual: None,
             preview_route: 0,
-            open: !f9,
             visible: true,
             settings_warning: false,
         };

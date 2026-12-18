@@ -94,7 +94,11 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP => {
             if let Some(mut menu) = menu.as_ref().and_then(|m| m.try_borrow_mut().ok()) {
-                menu.input(hwnd, msg, wp, lp);
+                if !menu.open && msg == WM_LBUTTONUP {
+                    PostMessageW(hwnd, EVENT_ACTION, OPEN as usize, 0);
+                } else {
+                    menu.input(hwnd, msg, wp, lp);
+                }
             }
             0
         }
@@ -176,6 +180,7 @@ pub struct Panel {
     ready: bool,
     web_visible: bool,
     bounds: Option<Bounds>,
+    desktop: bool,
     shown: bool,
     epoch: u32,
     confirm: u32,
@@ -208,6 +213,7 @@ impl Panel {
                 ready: false,
                 web_visible: false,
                 bounds: None,
+                desktop: false,
                 shown: false,
                 epoch: 0,
                 confirm: 0,
@@ -215,6 +221,78 @@ impl Panel {
             })
         }
     }
+    pub fn set_host(&mut self, owner: HWND, desktop: bool) -> io::Result<()> {
+        if self.desktop == desktop {
+            return Ok(());
+        }
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+            let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            if desktop {
+                // A child is clipped to the header and moves with the map window.
+                SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+                SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, 0);
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    GWL_EXSTYLE,
+                    (ex & !(WS_EX_TOPMOST
+                        | WS_EX_LAYERED
+                        | WS_EX_APPWINDOW
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_NOACTIVATE)) as isize,
+                );
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    GWL_STYLE,
+                    ((style & !WS_POPUP) | WS_CHILD) as isize,
+                );
+                SetParent(self.hwnd, owner);
+                if GetParent(self.hwnd) != owner {
+                    return Err(io::Error::last_os_error());
+                }
+            } else {
+                SetParent(self.hwnd, std::ptr::null_mut());
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    GWL_STYLE,
+                    ((style & !WS_CHILD) | WS_POPUP) as isize,
+                );
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_APPWINDOW) as isize);
+                SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, owner as isize);
+                super::overlay::apply_overlay_flags(self.hwnd as isize, true, true)
+                    .map_err(io::Error::other)?;
+            }
+            SetWindowPos(
+                self.hwnd,
+                if desktop { HWND_TOP } else { HWND_TOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_FRAMECHANGED,
+            );
+        }
+        self.desktop = desktop;
+        self.bounds = None;
+        self.shown = false;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bounds.map_or(0, |b| b.h)
+    }
+
     pub fn ready(&mut self) {
         self.ready = true;
         self.dirty = true;
@@ -268,7 +346,7 @@ impl Panel {
                 m.dpi = dpi;
                 m.measure_status();
             }
-            if open && !m.open {
+            if open && !m.open && !self.desktop {
                 unsafe {
                     SetLayeredWindowAttributes(self.hwnd, 0, 248, LWA_ALPHA);
                 }
@@ -308,12 +386,16 @@ impl Panel {
         };
         let px = |v: i32| (v * dpi as i32 + 48) / 96;
         let b = Bounds {
-            x: area.x + px(8),
-            y: area.y + px(8),
+            x: if self.desktop {
+                (area.w - px(w)) / 2
+            } else {
+                area.x + px(8)
+            },
+            y: if self.desktop { 0 } else { area.y + px(8) },
             w: px(w),
             h: px(h),
         };
-        if !open && (self.dirty || self.bounds != Some(b)) {
+        if !self.desktop && !open && (self.dirty || self.bounds != Some(b)) {
             let result = super::canvas::Canvas::new(b.w, b.h).and_then(|mut strip| {
                 strip.paint_status(&self.menu.borrow())?;
                 strip.present(self.hwnd, b)
@@ -331,7 +413,15 @@ impl Panel {
         if self.bounds != Some(b) || (show_web && !self.web_visible) {
             self.bounds = Some(b);
             unsafe {
-                SetWindowPos(self.hwnd, HWND_TOPMOST, b.x, b.y, b.w, b.h, SWP_NOACTIVATE);
+                SetWindowPos(
+                    self.hwnd,
+                    if self.desktop { HWND_TOP } else { HWND_TOPMOST },
+                    b.x,
+                    b.y,
+                    b.w,
+                    b.h,
+                    SWP_NOACTIVATE,
+                );
             }
             if let Some(web) = &self.web {
                 let _ = web.set_bounds(wry::Rect {

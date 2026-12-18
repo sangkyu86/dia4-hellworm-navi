@@ -313,7 +313,7 @@ impl Menu {
                         label(rect(14, 44, 44, 28), "순환로", MUTED, DT_LEFT);
                         label(rect(338, 44, 38, 28), "지도", MUTED, DT_LEFT);
                     }
-                    label(rect(0, h - 30, w, 25), "제작. sangkyu86", MUTED, DT_CENTER);
+                    label(rect(0, h - 30, w, 25), "배틀태그 : chl39#3379   ·   문의: sangkyu86@gmail.com", MUTED, DT_CENTER);
                 } else {
                     label(rect(7, 0, w - 46, h), &self.status, TEXT, DT_LEFT);
                     label(rect(w - 29, 0, 22, h), "F9", MUTED, DT_RIGHT);
