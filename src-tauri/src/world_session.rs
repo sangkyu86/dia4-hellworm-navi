@@ -262,6 +262,7 @@ pub(super) struct WorldSession {
     pending: Option<Pending>,
     current: Option<Confirmed>,
     previous: Option<Confirmed>,
+    velocity: Option<(f32, f32)>,
     misses: u8,
     rejected: Option<(MapView, Instant, RgbaImage)>,
     routes: Vec<usize>,
@@ -277,6 +278,7 @@ impl WorldSession {
         std::thread::Builder::new()
             .name("d4-tab-registration".into())
             .spawn(move || {
+                automatch::terrain_index::warm_up();
                 let mut last_label = None;
                 while let Ok(job) = recv.recv() {
                     let terrain = automatch::search_world_cancellable(
@@ -321,6 +323,7 @@ impl WorldSession {
             pending: None,
             current: None,
             previous: None,
+            velocity: None,
             misses: 0,
             rejected: None,
             routes: Vec::new(),
@@ -331,6 +334,7 @@ impl WorldSession {
     }
 
     pub fn leave(&mut self, gameplay: bool) {
+        self.velocity = None;
         self.pending = None;
         if let Some(last) = self.current.take() {
             self.previous =
@@ -379,7 +383,20 @@ impl WorldSession {
             {
                 return self.current.as_ref().map(|l| &l.pose);
             }
-            if let Some(pose) = track(&last.pose).filter(|p| p.score >= WORLD_KEEP) {
+            let sign = if last.pose.signed >= 0. { 1 } else { -1 };
+            let velocity = self
+                .velocity
+                .take()
+                .filter(|_| last.verified.elapsed() < Duration::from_millis(220));
+            if let Some(pose) = automatch::track_predicted(frame, &last.pose, sign, velocity)
+                .filter(|p| p.score >= WORLD_KEEP)
+            {
+                let delta = (pose.ox - last.pose.ox, pose.oy - last.pose.oy);
+                self.velocity = (pose.f == last.pose.f
+                    && delta != (0., 0.)
+                    && self.misses == 0
+                    && last.verified.elapsed() < Duration::from_millis(220))
+                .then_some(delta);
                 last.pose = pose;
                 last.view = view;
                 last.verified = Instant::now();

@@ -320,6 +320,71 @@ fn fine_motion(frame: &RgbaImage, previous: &[u8; 100], center: &[u8; 100]) -> O
         .then_some((best.1, best.2))
 }
 
+// Icons can replace a cluster of samples entirely. Count agreements instead
+// of charging the full brightness difference of each new icon. Require
+// textured evidence spread over the HUD, not just a patch of dark background.
+fn visible_terrain(a: &[u8; 100], b: &[u8; 100]) -> Option<u32> {
+    let mut regions = [(0u32, 0u32, 0u32); 4];
+    let mut support = 0;
+    let mut error = 0;
+    for (i, (&old, &current)) in a.iter().zip(b).enumerate() {
+        if matches!(i, 44 | 45 | 54 | 55) {
+            continue;
+        }
+        let d = old.abs_diff(current);
+        if d > 3 {
+            continue;
+        }
+        let value = u32::from(old);
+        let (count, sum, squares) = &mut regions[2 * (i / 50) + (i % 10) / 5];
+        *count += 1;
+        *sum += value;
+        *squares += value * value;
+        support += 1;
+        error += u32::from(d);
+    }
+    if support < 70 || error > support * 2 {
+        return None;
+    }
+    let textured = regions
+        .into_iter()
+        .filter(|&(n, sum, sq)| n >= 12 && n * sq - sum * sum >= 25 * n * n)
+        .count();
+    (textured >= 3).then_some(4 * support - error)
+}
+
+// Retry only failed fine matches. Differentiate an icon change from actual
+// scrolling, including shifts finer than the 48-cell displacement grid.
+fn marker_motion(
+    frame: &RgbaImage,
+    previous: &[u8; 100],
+    center: &[u8; 100],
+) -> Option<(i32, i32)> {
+    if frame.width().min(frame.height()) < 28 {
+        return None;
+    }
+    let mut best = (0, 0, 0);
+    let mut second = 0;
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            let score = if (dx, dy) == (0, 0) {
+                visible_terrain(previous, center)
+            } else {
+                visible_terrain(previous, &terrain_signature(frame, dx, dy))
+            };
+            if let Some(s) = score {
+                if s > best.0 {
+                    second = best.0;
+                    best = (s, dx, dy);
+                } else {
+                    second = second.max(s);
+                }
+            }
+        }
+    }
+    (best.0 >= second + 16).then_some((best.1, best.2))
+}
+
 fn same_terrain(a: &[u8; 100], b: &[u8; 100]) -> bool {
     let mut changed = 0;
     let mut total = 0u32;
@@ -398,10 +463,14 @@ impl Session {
     ) -> Option<(MiniLock, MiniSource)> {
         let now = Instant::now();
         let signature = terrain_signature(frame, 0, 0);
-        let unchanged = self
+        let same = self
             .signature
             .as_ref()
             .is_some_and(|s| same_terrain(s, &signature));
+        let shift_px = self.signature.as_ref().filter(|_| !same).and_then(|s| {
+            fine_motion(frame, s, &signature).or_else(|| marker_motion(frame, s, &signature))
+        });
+        let unchanged = same || shift_px == Some((0, 0));
         if unchanged {
             if let (Some((pose, anchor)), Some((_, observed))) = (&self.pose, &mut self.reference) {
                 if self.pending.is_none()
@@ -420,14 +489,21 @@ impl Session {
         if let (Some((pose, anchor)), Some((prev, observed))) =
             (&mut self.pose, &mut self.reference)
         {
-            if anchor.elapsed() < Duration::from_millis(900)
+            // A matching keyframe provides direct evidence of zero movement.
+            // Do not expire a stationary HUD while waiting for registration.
+            // Only renew the motion budget when the signature still belongs
+            // to the last absolute fix. A motion-derived reference cannot
+            // repeatedly extend its own lifetime by stopping between steps.
+            if unchanged && observed.elapsed() < Duration::from_millis(180) {
+                if self.last_change <= *anchor {
+                    *anchor = now;
+                }
+                *observed = now;
+                source = Some(MiniSource::Motion);
+            } else if anchor.elapsed() < Duration::from_millis(900)
                 && observed.elapsed() < Duration::from_millis(180)
             {
-                let shift = self
-                    .signature
-                    .as_ref()
-                    .filter(|_| !unchanged)
-                    .and_then(|s| fine_motion(frame, s, &signature))
+                let shift = shift_px
                     .map(|(dx, dy)| {
                         (
                             dx as f32 / frame.width() as f32,
@@ -456,8 +532,36 @@ impl Session {
                         source = None;
                     }
                 } else if observed.elapsed() < Duration::from_millis(150) {
-                    self.signature = None;
+                    // Retain the last trustworthy samples through brief occlusion.
+                    // The observation timestamp still expires during a full cover.
                     source = Some(MiniSource::Held);
+                }
+            }
+        }
+        // Before cancelling pending work, try a bounded local registration
+        // against the current frame. Never bridge a capture gap or a teleport.
+        if source.is_none()
+            && self
+                .reference
+                .as_ref()
+                .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(180))
+        {
+            if let Some((old, _)) = &self.pose {
+                let recovered = self
+                    .tab
+                    .as_ref()
+                    .and_then(|tab| tab.verify_tracked(frame, old))
+                    .or_else(|| mini_local(frame, old, 4, &[1.], old.signed.signum() as i8))
+                    .filter(|p| {
+                        p.score >= 0.74
+                            && ((p.cx - old.cx) / old.span_x).hypot((p.cy - old.cy) / old.span_y())
+                                < 0.15
+                    });
+                if let Some(lock) = recovered {
+                    self.pose = Some((lock, now));
+                    self.reference = Some((grid.clone(), now));
+                    self.signature = Some(signature);
+                    source = Some(MiniSource::Absolute);
                 }
             }
         }
@@ -488,13 +592,19 @@ impl Session {
                 };
                 if captured.elapsed() < Duration::from_secs(2) {
                     let measured = if from_tab {
-                        self.tab.as_ref().and_then(|tab| tab.verify(frame, &center))
+                        self.tab.as_ref().and_then(|tab| {
+                            if hint.is_some() {
+                                tab.verify_tracked(frame, &center)
+                            } else {
+                                tab.verify(frame, &center)
+                            }
+                        })
                     } else {
                         mini_local(frame, &center, 4, &[1.], center.signed.signum() as i8)
                     };
                     if let Some(lock) = measured.filter(|p| {
                         p.score >= 0.55
-                            && (!matches!(source, Some(MiniSource::Motion))
+                            && (!matches!(source, Some(MiniSource::Motion | MiniSource::Absolute))
                                 || self.pose.as_ref().is_none_or(|(old, _)| {
                                     ((p.cx - old.cx) / old.span_x)
                                         .hypot((p.cy - old.cy) / old.span_y())
@@ -684,6 +794,87 @@ mod tests {
         assert_eq!(fine_motion(&flat, &[0; 100], &[0; 100]), None);
     }
 
+    fn add_markers(frame: &mut RgbaImage) {
+        for (x, y, p) in frame.enumerate_pixels_mut() {
+            for (cx, cy, rgb) in [
+                (34, 34, [233, 45, 38]),
+                (84, 35, [237, 207, 123]),
+                (37, 85, [250, 250, 250]),
+            ] {
+                if x.abs_diff(cx).pow(2) + y.abs_diff(cy).pow(2) <= 13 * 13 {
+                    *p = image::Rgba([rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markers_do_not_reset_a_stationary_route_or_hide_its_first_step() {
+        let (pose, frame, _) = sample();
+        let service = Corrections::new(None);
+        let mut session = Session::new(&service, vec![pose.route_idx], None);
+        let now = Instant::now();
+        session.last_change = now - Duration::from_secs(5);
+        session.pose = Some((pose.clone(), now - Duration::from_secs(2)));
+        session.signature = Some(terrain_signature(&frame, 0, 0));
+        session.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), now));
+        let (_tx, rx) = mpsc::channel();
+        session.pending = Some(rx);
+        let mut marked = frame.clone();
+        add_markers(&mut marked);
+        let (still, source) = session
+            .locate(&marked, &service)
+            .expect("icons hid stationary route");
+        assert!(matches!(source, MiniSource::Motion));
+        assert_eq!((still.cx, still.cy), (pose.cx, pose.cy));
+        assert!(session.stationary());
+        let mut moved = RgbaImage::from_fn(120, 120, |x, y| *frame.get_pixel((x + 2).min(119), y));
+        add_markers(&mut moved);
+        let (step, source) = session
+            .locate(&moved, &service)
+            .expect("icons hid scrolling route");
+        assert!(matches!(source, MiniSource::Motion));
+        assert!((step.cx - pose.cx - 2. * pose.span_x / 120.).abs() < 0.00001);
+        assert_eq!(step.cy, pose.cy);
+    }
+
+    #[test]
+    fn markers_cannot_anchor_blank_or_unrelated_terrain() {
+        let (_, mut original, _) = sample();
+        add_markers(&mut original);
+        let previous = terrain_signature(&original, 0, 0);
+        let (_, other, _) = sample_at(route_index("skovos-east").unwrap(), 0.4, 0.4);
+        for mut changed in [RgbaImage::new(120, 120), other] {
+            add_markers(&mut changed);
+            let current = terrain_signature(&changed, 0, 0);
+            assert!(marker_motion(&changed, &previous, &current).is_none());
+        }
+    }
+
+    #[test]
+    fn walking_after_a_long_stop_keeps_the_verified_origin() {
+        let (pose, _, _) = sample();
+        let service = Corrections::new(None);
+        let mut session = Session::new(&service, vec![pose.route_idx], None);
+        let image = RgbaImage::from_fn(128, 128, |x, y| {
+            let v = (x * 53 ^ y * 97 ^ (x * y * 13)) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let a = image::imageops::crop_imm(&image, 1, 1, 120, 120).to_image();
+        let b = image::imageops::crop_imm(&image, 2, 0, 120, 120).to_image();
+        let now = Instant::now();
+        session.last_change = now - Duration::from_secs(8);
+        session.pose = Some((pose.clone(), now - Duration::from_secs(7)));
+        session.signature = Some(terrain_signature(&a, 0, 0));
+        session.reference = Some((high_pass(&minimap_patch(&a, MOTION_GRID), 4), now));
+        let (_tx, rx) = mpsc::channel();
+        session.pending = Some(rx);
+        assert!(session.locate(&a, &service).is_some());
+        let (p, source) = session.locate(&b, &service).unwrap();
+        assert!(matches!(source, MiniSource::Motion));
+        assert!((p.cx - pose.cx - pose.span_x / 120.).abs() < 0.00001);
+    }
+
     #[test]
     fn hud_recovers_the_selected_route_near_its_edge_without_a_tab_arrow() {
         let (expected, frame, _) = sample();
@@ -722,6 +913,40 @@ mod tests {
         assert!(session.pending.is_some());
         session.locate(&RgbaImage::new(frame.width(), frame.height()), &cs);
         assert!(!session.stationary());
+    }
+
+    #[test]
+    fn stationary_hud_survives_registration_timeout_but_not_a_blank_frame() {
+        let (pose, frame, _) = sample();
+        let service = Corrections::new(None);
+        let mut session = Session::new(&service, vec![pose.route_idx], None);
+        let now = Instant::now();
+        let old = now - Duration::from_secs(3);
+        session.pose = Some((pose.clone(), old));
+        session.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), now));
+        session.signature = Some(terrain_signature(&frame, 0, 0));
+        let (_tx, rx) = mpsc::channel();
+        session.pending = Some(rx);
+        let (still, _) = session.locate(&frame, &service).unwrap();
+        assert_eq!((still.cx, still.cy), (pose.cx, pose.cy));
+        assert_eq!(session.pose.as_ref().unwrap().1, old);
+        assert!(session
+            .locate(&RgbaImage::new(120, 120), &service)
+            .is_none());
+    }
+
+    #[test]
+    fn fresh_local_match_bridges_motion_timeout() {
+        let (pose, frame, _) = sample();
+        let service = Corrections::new(None);
+        let mut session = Session::new(&service, vec![pose.route_idx], None);
+        let now = Instant::now();
+        session.pose = Some((pose.clone(), now - Duration::from_secs(1)));
+        session.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), now));
+        let (found, source) = session.locate(&frame, &service).unwrap();
+        assert!(matches!(source, MiniSource::Absolute));
+        assert_eq!(found.route_idx, pose.route_idx);
+        assert!((found.cx - pose.cx).abs() < 0.01 && (found.cy - pose.cy).abs() < 0.01);
     }
 
     #[test]

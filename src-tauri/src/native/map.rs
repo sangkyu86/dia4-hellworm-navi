@@ -303,19 +303,6 @@ fn world(c: &Canvas, atlas: &Atlas, selected: usize, all: bool, h: f32) {
         }
         carry = (carry - len).max(18.);
     }
-    if let Some(wp) = r.waypoint_pos {
-        let q = wp.at(full);
-        let diamond = [
-            p(q.X, q.Y - 11.),
-            p(q.X + 11., q.Y),
-            p(q.X, q.Y + 11.),
-            p(q.X - 11., q.Y),
-            p(q.X, q.Y - 11.),
-        ];
-        c.polygon(&diamond, 0xff60a5fa);
-        c.line(&diamond, EDGE, 2.5);
-        c.dot(q, 2.6, EDGE, 0, 0.);
-    }
 }
 
 // The frame is in surface pixels, including the offset of a cropped or panned map.
@@ -334,6 +321,19 @@ fn world_points(c: &Canvas, atlas: &Atlas, selected: usize, all: bool, frame: No
             }
         }
     } else {
+        if let Some(wp) = atlas.routes[selected].waypoint_pos {
+            let q = wp.at(frame);
+            let diamond = [
+                p(q.X, q.Y - 8.),
+                p(q.X + 8., q.Y),
+                p(q.X, q.Y + 8.),
+                p(q.X - 8., q.Y),
+                p(q.X, q.Y - 8.),
+            ];
+            c.polygon(&diamond, 0xff60a5fa);
+            c.line(&diamond, EDGE, 2.);
+            c.dot(q, 2., EDGE, 0, 0.);
+        }
         for point in &atlas.routes[selected].route_points {
             c.dot(point.at(frame), 5.2, WHITE, EDGE, 2.2);
         }

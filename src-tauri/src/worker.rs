@@ -206,7 +206,14 @@ impl TabSelection {
 
     fn leave_tab(&mut self, gameplay: bool, now: Instant) {
         if !gameplay && !self.verified_tab.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
-            *self = Self::default();
+            // A missed HUD probe must not erase a confirmed route. Discard the
+            // old position and require a fresh HUD match before drawing again.
+            self.player = None;
+            self.candidates.clear();
+            self.verified_tab = None;
+            if self.automatic.is_none() {
+                self.terrain = None;
+            }
         }
     }
 
@@ -336,7 +343,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             Ok(f) => f,
             Err(e) => {
                 mini = None;
-                selection = TabSelection::default();
+                selection.leave_tab(false, Instant::now());
                 map_open = false;
                 world.leave(false);
                 dungeon.leave_map();
@@ -353,10 +360,9 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         if state == "in_game" && cfg.attach_to_diablo {
             tracked_rect = Some(fast_rect.or(cfg.minimap_rect).unwrap_or_else(|| minimap_rect_from_frame(&frame)));
         }
-        if state == "world_map" && !map_open {
-            selection = TabSelection::default();
+        if state != "world_map" {
+            map_open = false;
         }
-        map_open = state == "world_map";
 
         if state == "world_map" {
             // In the Korean dungeon map, the left floor selector lists
@@ -393,6 +399,13 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                 if dungeon.hidden {
                     selection = TabSelection::default();
                 } else if verified && confidence >= WORLD_ACCEPT {
+                    // A brief Tab press or a spurious map classification can
+                    // end before a new map is identified. Keep the HUD choice
+                    // until a verified replacement is available.
+                    if !map_open {
+                        selection = TabSelection::default();
+                        map_open = true;
+                    }
                     let marker_scan_due = last_marker_scan.elapsed() >= Duration::from_millis(250);
                     if marker_scan_due {
                         marker = crate::vision::tab_player_marker(&frame);
@@ -559,6 +572,18 @@ mod dungeon_tests {
         tab.observe(region, None, Some((-1., -1.)), now);
         tab.observe(region, None, None, now);
         assert!(tab.hud_routes(None).is_empty());
+    }
+
+    #[test]
+    fn confirmed_route_survives_a_missed_hud_probe_without_reusing_position() {
+        let now = Instant::now();
+        let east = automatch::route_index("skovos-east").unwrap();
+        let mut tab = TabSelection::default();
+        tab.observe(east, None, Some((0.14524767, 0.8014047)), now);
+        tab.leave_tab(false, now + Duration::from_secs(30));
+        tab.leave_tab(true, now + Duration::from_secs(31));
+        assert_eq!(tab.hud_routes(None), [east]);
+        assert!(tab.player.is_none() && tab.candidates.is_empty());
     }
 
     #[test]

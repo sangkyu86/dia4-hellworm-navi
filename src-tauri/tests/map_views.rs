@@ -21,6 +21,32 @@ fn matches_each_packaged_d4guides_map_to_its_route_coordinates() {
 }
 
 #[test]
+fn shifted_tinted_maps_keep_their_route_and_reject_stale_positions() {
+    use dia4_overlay_lib::automatch::{track_world, WORLD_ACCEPT, WORLD_MARGIN};
+    let candidates: Vec<_> = (0..templates().len()).collect();
+    for name in ["kehjistan-north-desert", "nahantu-kurast", "hawezar-wejinani", "kehjistan-fields-of-hatred"] {
+        let path = format!("{}/resources/previews/{name}.webp", env!("CARGO_MANIFEST_DIR"));
+        let map = image::open(path).unwrap().into_rgba8();
+        let scaled = imageops::resize(&map, 1230, 1230 * map.height() / map.width(), imageops::FilterType::Triangle);
+        let mut frame = imageops::crop_imm(&scaled, 260, 111, 800, 480).to_image();
+        for (x, y, pixel) in frame.enumerate_pixels_mut() {
+            pixel[0] = pixel[0].saturating_add(31);
+            if (341..400).contains(&x) && (147..176).contains(&y) {
+                *pixel = Rgba([235, 230, 226, 255]);
+            }
+        }
+        let found = search_world(&frame, &candidates, 0).unwrap();
+        let p = found.best;
+        assert_eq!(p.route_idx, route_index(name).unwrap(), "{name}");
+        assert!(p.score >= WORLD_ACCEPT && p.score - found.runner_up >= WORLD_MARGIN);
+        assert!((p.f - 1.5375).abs() < 0.045 && (p.ox + 0.325).abs() < 0.035 && (p.oy + 0.23125).abs() < 0.04);
+        let warm = track_world(&frame, &p, 0).unwrap();
+        assert!(track_world(&frame, &warm, 0).is_some());
+        assert!(track_world(&RgbaImage::new(800, 480), &warm, 0).is_none());
+    }
+}
+
+#[test]
 fn follows_movement_inside_the_pinned_route() {
     use dia4_overlay_lib::automatch::{search_minimap, track_minimap};
     let route = route_index("hawezar-wejinani").unwrap();

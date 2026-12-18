@@ -195,30 +195,20 @@ export const WorldMapOverlay: React.FC<{
               </g>
             ))}
 
-            {/* 5. Blue Waypoint Diamond (순간이동진) */}
-            {activeRoute.waypointPos && (
-              <g
-                transform={`translate(${activeRoute.waypointPos.x * svgW}, ${
-                  activeRoute.waypointPos.y * svgH
-                })`}
-                filter="url(#markerShadow)"
-              >
-                <polygon
-                  points="0,-11 11,0 0,11 -11,0"
-                  fill="#60A5FA"
-                  stroke="#0B1319"
-                  strokeWidth={2.5}
-                />
-                <circle cx={0} cy={0} r={2.6} fill="#0B1319" />
-              </g>
-            )}
-
-
           </>
         )
       )}
     </svg>
       <svg className="absolute inset-0 w-full h-full overflow-visible" aria-hidden="true">
+        {!isSanctuaryAll && activeRoute.waypointPos && (
+          <svg x={`${100 * activeRoute.waypointPos.x}%`} y={`${100 * activeRoute.waypointPos.y}%`}
+            width={20} height={20} overflow="visible">
+            <g filter="url(#markerShadow)">
+              <polygon points="0,-8 8,0 0,8 -8,0" fill="#60A5FA" stroke="#0B1319" strokeWidth={2} />
+              <circle r={2} fill="#0B1319" />
+            </g>
+          </svg>
+        )}
         {isSanctuaryAll ? routes.map(route => {
           const b = route.boundsInSanctuary;
           return b && route.routePoints.map(pt => (

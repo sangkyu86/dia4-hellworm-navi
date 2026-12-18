@@ -133,7 +133,8 @@ fn create_web(hwnd: HWND) -> Option<WebView> {
         .with_background_color((2, 6, 23, 255))
         .with_devtools(false)
         .with_navigation_handler(move |url| {
-            url == "about:blank" || (url.starts_with("data:text/html") && initial_document.replace(false))
+            url == "about:blank"
+                || (url.starts_with("data:text/html") && initial_document.replace(false))
         })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |req| {
@@ -196,7 +197,8 @@ impl Panel {
                 owner,
                 0,
             )?;
-            SetLayeredWindowAttributes(hwnd, 0, 248, LWA_ALPHA);
+            // The compact status strip uses per-pixel alpha. Only the open
+            // settings window uses SetLayeredWindowAttributes.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, menu.as_ref() as *const _ as isize);
             Ok(Self {
                 hwnd,
@@ -262,6 +264,15 @@ impl Panel {
             if m.status != status {
                 status.clone_into(&mut m.status);
             }
+            if !open && self.dirty {
+                m.dpi = dpi;
+                m.measure_status();
+            }
+            if open && !m.open {
+                unsafe {
+                    SetLayeredWindowAttributes(self.hwnd, 0, 248, LWA_ALPHA);
+                }
+            }
             m.open = open;
             m.pickers = pickers;
             m.choice = choice;
@@ -297,11 +308,26 @@ impl Panel {
         };
         let px = |v: i32| (v * dpi as i32 + 48) / 96;
         let b = Bounds {
-            x: area.x + (area.w - px(w)) / 2,
+            x: area.x + px(8),
             y: area.y + px(8),
             w: px(w),
             h: px(h),
         };
+        if !open && (self.dirty || self.bounds != Some(b)) {
+            let result = super::canvas::Canvas::new(b.w, b.h).and_then(|mut strip| {
+                strip.paint_status(&self.menu.borrow())?;
+                strip.present(self.hwnd, b)
+            });
+            if result.is_ok() {
+                self.bounds = Some(b);
+                self.dirty = false;
+            } else {
+                // Keep a readable GDI strip on systems without per-pixel composition.
+                unsafe {
+                    SetLayeredWindowAttributes(self.hwnd, 0, 185, LWA_ALPHA);
+                }
+            }
+        }
         if self.bounds != Some(b) || (show_web && !self.web_visible) {
             self.bounds = Some(b);
             unsafe {
@@ -365,6 +391,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strip_fits_the_message_and_keeps_letters_opaque() {
+        use crate::native::canvas::{Canvas, DrawingSystem};
+        let _drawing = DrawingSystem::start().unwrap();
+        let mut menu = Menu::new(vec![]);
+        for dpi in [96, 120, 144, 192] {
+            menu.dpi = dpi;
+            menu.status = "Tab 지도 대기".into();
+            menu.measure_status();
+            let small = menu.size().0;
+            menu.status = "미니맵 현재 위치 확인됨".into();
+            menu.measure_status();
+            let (w, h) = menu.size();
+            assert!(small < w && w < 440);
+            let px = |v| (v * dpi as i32 + 48) / 96;
+            let mut strip = Canvas::new(px(w), px(h)).unwrap();
+            strip.paint_status(&menu).unwrap();
+            let pixels = strip.pixels();
+            assert_eq!(pixels[0] >> 24, 128);
+            assert!(pixels.iter().any(|p| *p >> 24 == 255 && *p & 255 > 220));
+        }
+    }
+
+    #[test]
     fn nested_menu_dispatch_preserves_panel_readiness_and_hotkeys_in_order() {
         let hwnd = std::ptr::null_mut();
         unsafe {
@@ -372,7 +421,10 @@ mod tests {
             proc(hwnd, WM_HOTKEY, 8, 0);
         }
         DEFERRED.with_borrow_mut(|queue| {
-            let messages: Vec<_> = queue.drain(..).map(|msg| (msg.message, msg.wParam)).collect();
+            let messages: Vec<_> = queue
+                .drain(..)
+                .map(|msg| (msg.message, msg.wParam))
+                .collect();
             assert_eq!(messages, [(EVENT_ACTION, READY as usize), (WM_HOTKEY, 8)]);
         });
     }

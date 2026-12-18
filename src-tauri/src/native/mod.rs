@@ -207,6 +207,18 @@ impl Interface {
         self.draw()
     }
     fn set_panel_open(&mut self, open: bool) -> io::Result<()> {
+        if self.open && !open {
+            // Clear constant-alpha mode before UpdateLayeredWindow resumes.
+            // apply_overlay_flags below restores layering and capture exclusion.
+            unsafe {
+                let style = GetWindowLongPtrW(self.panel.hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(
+                    self.panel.hwnd,
+                    GWL_EXSTYLE,
+                    style & !(WS_EX_LAYERED as isize),
+                );
+            }
+        }
         self.open = open;
         if self.open && !self.visible {
             self.visible = true;

@@ -4,6 +4,8 @@ use super::*;
 pub struct TabTerrain {
     pub route: usize,
     grid: Grid,
+    #[cfg(target_arch = "x86_64")]
+    pyramid: [Grid; 2],
     map_view: (usize, f32, f32, f32),
     // Rectangle of the selected route, in the coordinates of the captured grid.
     rect: (f32, f32, f32, f32),
@@ -46,6 +48,9 @@ impl TabTerrain {
                 width * w as f32 * sx,
                 height * h as f32 * sy,
             ),
+            #[cfg(target_arch = "x86_64")]
+            pyramid: [2, 4]
+                .map(|step| resample(grid.w, grid.h, &grid.v, grid.w / step, grid.h / step)),
             grid,
         })
     }
@@ -64,16 +69,19 @@ impl TabTerrain {
         if size < 10 || size >= self.grid.w.min(self.grid.h) {
             return None;
         }
-        let mut patch = minimap_patch(hud, size);
+        // Exclude overlapping portals, party icons and the player marker.
+        let patch = masked_patch(hud, size, 0.18);
+        self.scan_patch(&patch, centre, exclude)
+    }
+
+    fn scan_patch(
+        &self,
+        patch: &Grid,
+        centre: Option<((f32, f32), i32)>,
+        exclude: Option<(i32, i32)>,
+    ) -> Option<MiniLock> {
+        let size = patch.w;
         let half = size as f32 * 0.5;
-        // Portals, party icons and the player arrow can overlap at the HUD centre.
-        for y in 0..size {
-            for x in 0..size {
-                if (x as f32 + 0.5 - half).hypot(y as f32 + 0.5 - half) < size as f32 * 0.18 {
-                    patch.m[y * size + x] = 0.;
-                }
-            }
-        }
         let (l, t, w, h) = self.rect;
         let (xmin, xmax, ymin, ymax, step) = if let Some(((cx, cy), r)) = centre {
             let (x, y) = (
@@ -87,7 +95,7 @@ impl TabTerrain {
         let scan = |x0: i32, x1: i32, y0: i32, y1: i32| {
             slide_patch(
                 &self.grid,
-                &patch,
+                patch,
                 (x0.max(xmin), x1.min(xmax)),
                 (y0.max(ymin), y1.min(ymax)),
                 step,
@@ -128,6 +136,162 @@ impl TabTerrain {
             .filter(|m| m.score >= 0.74)
     }
 
+    // Restrict extra masking to a previously tracked location. A global
+    // lookup must still pass the full unmodified ambiguity checks.
+    pub(super) fn verify_tracked(&self, hud: &RgbaImage, p: &MiniLock) -> Option<MiniLock> {
+        if let Some(lock) = self.verify(hud, p) {
+            return Some(lock);
+        }
+        let size = (p.span_x * self.rect.2).round() as usize;
+        if p.route_idx != self.route || size < 10 || size >= self.grid.w.min(self.grid.h) {
+            return None;
+        }
+        let mut patch = masked_patch(hud, size, 0.18);
+        // Detect icons before averaging colors. Even one bright edge can
+        // dominate a cell on dark terrain. Exclude the entire affected cell.
+        let (w, h) = hud.dimensions();
+        let mut changed = false;
+        for (i, mask) in patch.m.iter_mut().enumerate() {
+            if *mask == 0. {
+                continue;
+            }
+            let x = i % size;
+            let y = i / size;
+            let col = |n: usize| (w as usize * n / size) as u32;
+            let row = |n: usize| (h as usize * n / size) as u32;
+            let marker = (row(y)..row(y + 1)).any(|v| {
+                (col(x)..col(x + 1)).any(|u| {
+                    let [r, g, b, _] = hud.get_pixel(u, v).0;
+                    let peak = r.max(g).max(b);
+                    peak >= 222 || (peak >= 135 && peak - r.min(g).min(b) >= 90)
+                })
+            });
+            if marker {
+                *mask = 0.;
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        // slide_patch additionally requires at least 30% of the whole square.
+        self.scan_patch(&patch, Some(((p.cx, p.cy), 3)), None)
+            .filter(|m| {
+                m.score >= 0.78
+                    && ((m.cx - p.cx) / p.span_x).hypot((m.cy - p.cy) / p.span_y()) < 0.15
+            })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn quick_locate(
+        &self,
+        hud: &RgbaImage,
+        sizes: &[usize],
+        prior: Option<(f32, f32)>,
+    ) -> Option<MiniLock> {
+        if !correlation::available() {
+            return None;
+        }
+
+        let (l, t, w, h) = self.rect;
+        let mut patch = minimap_patch(hud, 12);
+        for (i, m) in patch.m.iter_mut().enumerate() {
+            if (4..8).contains(&(i % 12)) && (4..8).contains(&(i / 12)) {
+                *m = 0.;
+            }
+        }
+        let mut ranked = Vec::new();
+        let mut scores = Vec::new();
+        let mut hits = Vec::new();
+        for &size in sizes {
+            let level = if size < 32 {
+                &self.pyramid[0]
+            } else {
+                &self.pyramid[1]
+            };
+            let sx = self.grid.w as f32 / level.w as f32;
+            let sy = self.grid.h as f32 / level.h as f32;
+            let side = (size as f32 / sx).round() as usize;
+            if side < 5 || side >= level.w.min(level.h) {
+                continue;
+            }
+            let cols = level.w - side + 1;
+            if !correlation::hud_scores(level, &patch, side, &mut scores) {
+                continue;
+            }
+            let mut peak = (0., 0., 0.);
+            let mut second = (0., 0., 0.);
+            correlation::hud_candidates(&scores, 0.56, &mut hits);
+            for &i in &hits {
+                let score = scores[i];
+                if !score.is_finite() || score <= second.0 {
+                    continue;
+                }
+                let dx = ((i % cols) as f32 + side as f32 * 0.5) * sx;
+                let dy = ((i / cols) as f32 + side as f32 * 0.5) * sy;
+                if prior.is_some_and(|(x, y)| {
+                    (l + x * w - dx).abs().max((t + y * h - dy).abs()) > w * 0.055
+                }) {
+                    continue;
+                }
+
+                let far = (peak.1 - dx).abs().max((peak.2 - dy).abs()) > size as f32 * 0.30;
+                if score > peak.0 {
+                    if far {
+                        second = peak;
+                    }
+                    peak = (score, dx, dy);
+                } else if far {
+                    second = (score, dx, dy);
+                }
+            }
+            for (score, x, y) in [peak, second] {
+                if score >= 0.56 {
+                    ranked.push((score, size, (x - l) / w, (y - t) / h));
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let &(score, size, cx, cy) = ranked.first()?;
+        let nearby = |x: f32, y: f32| ((x - cx) * w).hypot((y - cy) * h) <= size as f32 * 0.28;
+        let support = ranked
+            .iter()
+            .take_while(|p| p.0 >= score - 0.05)
+            .filter(|p| nearby(p.2, p.3))
+            .count();
+        let margin = if support >= 3 && score >= 0.88 {
+            0.055
+        } else {
+            0.09
+        };
+        // A straight road can match at several incompatible scales at the same point.
+        let ambiguous = ranked.iter().skip(1).any(|&(s, other, x, y)| {
+            let ratio = other as f32 / size as f32;
+            (s >= score - margin && !nearby(x, y))
+                || (s >= score - 0.06 && !(0.69..=1.45).contains(&ratio))
+        });
+        if score < 0.78 || ambiguous {
+            return None;
+        }
+        let center = Some(((cx, cy), 3));
+        let mut pose = self.scan(hud, size, center, None)?;
+        if pose.score < 0.93 {
+            let at = sizes.binary_search(&size).ok()?;
+            for &neighbor in &sizes[at.saturating_sub(1)..(at + 2).min(sizes.len())] {
+                if neighbor == size {
+                    continue;
+                }
+                if let Some(other) = self.scan(hud, neighbor, center, None) {
+                    if other.score > pose.score {
+                        pose = other;
+                    }
+                }
+            }
+        }
+
+        (pose.score >= 0.86).then_some(pose)
+    }
+
     pub fn locate(
         &self,
         hud: &RgbaImage,
@@ -135,7 +299,7 @@ impl TabTerrain {
         seed: Option<(f32, f32)>,
     ) -> Option<MiniLock> {
         if let Some(p) = previous {
-            if let Some(m) = self.verify(hud, p) {
+            if let Some(m) = self.verify_tracked(hud, p) {
                 return Some(m);
             }
         }
@@ -153,13 +317,49 @@ impl TabTerrain {
             sizes.push(size);
             size = ((size as f32 * 1.12).round() as usize).max(size + 1);
         }
-        let mut peaks: Vec<_> = sizes
-            .into_iter()
-            .filter_map(|sz| self.scan(hud, sz, centre, None))
-            .collect();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(pose) = self.quick_locate(hud, &sizes, prior) {
+            return Some(pose);
+        }
+        let scan_band = |band: &[usize]| {
+            band.iter()
+                .filter_map(|&sz| self.scan(hud, sz, centre, None))
+                .collect::<Vec<_>>()
+        };
+        let mut peaks = if centre.is_none()
+            && sizes.len() >= 8
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+        {
+            let (small, large) = sizes.split_at(sizes.len() / 2);
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| scan_band(small));
+                let second = scan_band(large);
+                let mut results = first.join().expect("HUD scale search");
+                results.extend(second);
+                results
+            })
+        } else {
+            scan_band(&sizes)
+        };
         peaks.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let best = peaks.first()?;
-        let refined = self.verify(hud, best)?;
+        // Reconsider the scale only if a distant rival would invalidate the first peak.
+        let mut refined = self.verify(hud, peaks.first()?)?;
+        let conflicts = |p: &MiniLock| {
+            (p.cx - refined.cx).hypot((p.cy - refined.cy) * self.rect.3 / self.rect.2)
+                > 0.35 * refined.span_x
+                && p.score + 0.035 >= refined.score
+        };
+        if peaks.iter().skip(1).any(conflicts) {
+            if let Some(p) = peaks
+                .iter()
+                .take(4)
+                .filter_map(|p| self.verify(hud, p))
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+                .filter(|p| p.score > refined.score + 0.035)
+            {
+                refined = p;
+            }
+        }
         if refined.score < 0.76 {
             return None;
         }
@@ -217,6 +417,28 @@ mod tests {
         assert!((m.cy - (198. / 480. - y) / h).abs() < 0.012);
         assert!((m.span_x - 80. / (800. * w)).abs() < 0.008);
         assert!(tab.verify(&hud, &m).is_some());
+        let mut marked = hud.clone();
+        for (u, v, pixel) in marked.enumerate_pixels_mut() {
+            for (x, y) in [(47, 47), (112, 48), (47, 111)] {
+                if u.abs_diff(x).pow(2) + v.abs_diff(y).pow(2) <= 15 * 15 {
+                    *pixel = image::Rgba([245, 217, 117, 255]);
+                }
+            }
+        }
+        assert!(
+            tab.verify(&marked, &m).is_none(),
+            "fixture must exercise icon masking"
+        );
+        let recovered = tab
+            .verify_tracked(&marked, &m)
+            .expect("visible terrain around gold icons");
+        assert_eq!((recovered.cx, recovered.cy), (m.cx, m.cy));
+        assert!(tab
+            .verify_tracked(
+                &RgbaImage::from_pixel(160, 160, image::Rgba([245, 217, 117, 255])),
+                &m
+            )
+            .is_none());
         let flat = RgbaImage::from_pixel(160, 160, image::Rgba([90; 4]));
         assert!(tab.locate(&flat, None, None).is_none());
         let mut repeated = terrain.clone();

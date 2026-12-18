@@ -262,6 +262,39 @@ impl Canvas {
             }
         }
     }
+    /// Turn the GDI status strip into premultiplied pixels. Only the dark
+    /// background is translucent. Glyph interiors stay opaque.
+    pub fn paint_status(&mut self, menu: &super::panel_fallback::Menu) -> io::Result<()> {
+        unsafe {
+            menu.paint(self.dc);
+            GdiFlush();
+            let mut section: DIBSECTION = mem::zeroed();
+            if GetObjectW(
+                self.dib,
+                mem::size_of::<DIBSECTION>() as i32,
+                (&mut section as *mut DIBSECTION).cast(),
+            ) == 0
+                || section.dsBm.bmBits.is_null()
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Canvas owns a top-down 32-bit DIB of exactly w*h pixels.
+            let pixels = std::slice::from_raw_parts_mut(
+                section.dsBm.bmBits.cast::<u32>(),
+                self.w as usize * self.h as usize,
+            );
+            for pixel in pixels {
+                let rgb = *pixel & 0xffffff;
+                *pixel = if rgb == 0x020617 {
+                    0x8001030c
+                } else {
+                    0xff000000 | rgb
+                };
+            }
+        }
+        Ok(())
+    }
+
     pub fn present(&self, hwnd: HWND, b: Bounds) -> io::Result<()> {
         unsafe {
             check(gp::GdipFlush(self.g, gp::FlushIntentionSync))?;

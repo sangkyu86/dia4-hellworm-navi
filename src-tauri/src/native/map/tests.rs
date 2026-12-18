@@ -75,6 +75,28 @@ fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() 
 }
 
 #[test]
+fn waypoint_keeps_its_screen_size_across_zoom_levels() {
+    let _drawing = DrawingSystem::start().unwrap();
+    let mut atlas = Atlas::load().unwrap();
+    atlas.routes[0].route_points.clear();
+    atlas.routes[0].waypoint_pos = Some(data::Point { x: 0.5, y: 0.5 });
+    let c = Canvas::new(64, 64).unwrap();
+    let mut first = None;
+    for (w, h) in [(600., 350.), (1200., 704.), (4800., 2800.)] {
+        let frame = rect(32. - w / 2., 32. - h / 2., w, h);
+        c.begin(w / 1200., h / 704., frame.x, frame.y).unwrap();
+        c.screen_coordinates().unwrap();
+        world_points(&c, &atlas, 0, false, frame);
+        let pixels = c.pixels();
+        assert!(pixels.iter().filter(|p| **p >> 24 >= 128).count() > 100);
+        assert_eq!(
+            first.get_or_insert_with(|| pixels.to_vec()).as_slice(),
+            pixels
+        );
+    }
+}
+
+#[test]
 fn tab_visit_dots_keep_their_pixel_diameter_while_zooming_and_panning() {
     let _drawing = DrawingSystem::start().unwrap();
     let mut atlas = Atlas::load().unwrap();

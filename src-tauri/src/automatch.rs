@@ -16,6 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub mod session;
 #[path = "tab_terrain.rs"]
 pub mod tab_terrain;
+#[cfg(target_arch = "x86_64")]
+#[path = "correlation.rs"]
+mod correlation;
+#[path = "terrain_index.rs"]
+pub(crate) mod terrain_index;
 
 fn unpack_template(bytes: &[u8]) -> Vec<u8> {
     use std::io::Read;
@@ -161,6 +166,16 @@ pub fn image_to_grid(img: &RgbaImage, gw: usize, gh_override: Option<usize>) -> 
     let gh = gh_override
         .unwrap_or_else(|| ((gw as f32) * (ih as f32) / (iw.max(1) as f32)).round() as usize)
         .max(4);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(g) = correlation::grid(img, gw, gh) {
+        return g;
+    }
+    scalar_grid(img, gw, gh)
+}
+
+fn scalar_grid(img: &RgbaImage, gw: usize, gh: usize) -> Grid {
+    let iw = img.width() as usize;
+    let ih = img.height() as usize;
     let raw = img.as_raw();
     let mut v = vec![0.0f32; gw * gh];
     let mut m = vec![0.0f32; gw * gh];
@@ -185,15 +200,13 @@ pub fn image_to_grid(img: &RgbaImage, gw: usize, gh_override: Option<usize>) -> 
                     let g = raw[i + 1] as f32;
                     let b = raw[i + 2] as f32;
                     let l = 0.299 * r + 0.587 * g + 0.114 * b;
-                    let mx = r.max(g).max(b);
-                    let mn = r.min(g).min(b);
-                    let sat = if mx > 1.0 { (mx - mn) / mx } else { 0.0 };
+                    let mx = raw[i].max(raw[i + 1]).max(raw[i + 2]) as u16;
+                    let mn = raw[i].min(raw[i + 1]).min(raw[i + 2]) as u16;
+                    // For 8-bit channels (max-min)/max > 0.62 iff 50*min < 19*max.
+                    let saturated = 50 * mn < 19 * mx;
                     sum += l;
                     n += 1;
-                    let is_ui = l < 9.0 || l > 232.0 || (sat > 0.62 && l > 70.0);
-                    if !is_ui {
-                        good += 1;
-                    }
+                    good += ((l >= 9.) & (l <= 232.) & ((l <= 70.) | !saturated)) as usize;
                     x += sx;
                 }
                 y += sy;
@@ -442,6 +455,69 @@ fn world_scales() -> Vec<f32> {
         .collect()
 }
 
+fn plane_scales(source: TerrainSource) -> Vec<f32> {
+    let mut levels = world_scales();
+    // Luminance peaks can fall between two adjacent contrast scales.
+    if source == TerrainSource::Luminance {
+        let intermediate: Vec<_> = levels.windows(2).map(|p| (p[0] * p[1]).sqrt()).collect();
+        levels.extend(intermediate);
+    }
+    levels
+}
+
+fn world_peak(
+    screen: &Grid,
+    terrain: &Grid,
+    xs: (i32, i32),
+    ys: (i32, i32),
+    step: usize,
+    min_n: f32,
+    polarity: i8,
+) -> Option<(f32, f32, i32, i32)> {
+    #[cfg(target_arch = "x86_64")]
+    let accelerated = correlation::available();
+    #[cfg(not(target_arch = "x86_64"))]
+    let accelerated = false;
+    let mut peaks = [(f32::NEG_INFINITY, 0, 0); 4];
+    let sparse = screen.w.min(terrain.w) * screen.h.min(terrain.h) >= 640;
+    let limit = if accelerated && sparse { 4 } else { 1 };
+    for y in (ys.0..=ys.1).step_by(step) {
+        for x in (xs.0..=xs.1).step_by(step) {
+            #[cfg(target_arch = "x86_64")]
+            let r = if accelerated {
+                correlation::estimate(screen, terrain, x, y, min_n, sparse)
+            } else {
+                zncc_at(screen, terrain, x, y, min_n)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let r = zncc_at(screen, terrain, x, y, min_n);
+            let Some(r) = r else { continue };
+            let score = apply_polarity(r, polarity);
+            if score > peaks[limit - 1].0 {
+                let mut j = limit - 1;
+                while j > 0 && score > peaks[j - 1].0 {
+                    peaks[j] = peaks[j - 1];
+                    j -= 1;
+                }
+                peaks[j] = (score, x, y);
+            }
+        }
+    }
+    let mut best = None;
+    for &(score, x, y) in &peaks[..limit] {
+        if !score.is_finite() {
+            break;
+        }
+        if let Some(r) = zncc_at(screen, terrain, x, y, min_n) {
+            let score = apply_polarity(r, polarity);
+            if best.is_none_or(|(s, _, _, _)| score > s) {
+                best = Some((score, r, x, y));
+            }
+        }
+    }
+    best
+}
+
 fn best_world_for_route(
     screen_hp: &Grid,
     valid: f32,
@@ -457,7 +533,9 @@ fn best_world_for_route(
     let sh = screen_hp.h as f32;
     let mut best: Option<WorldLock> = None;
     for &f in scales {
-        if cancel.load(Ordering::Relaxed) { return None; }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let tw = (f * sw).round() as usize;
         let th = ((tw as f32) / t.aspect.max(0.1)).round() as usize;
         if tw < 8 || th < 6 {
@@ -468,27 +546,20 @@ fn best_world_for_route(
         let step = if tw * th > 2400 { 2 } else { 1 };
         let mw = (0.3 * (tw as f32).min(sw)) as i32;
         let mh = (0.3 * (th as f32).min(sh)) as i32;
-        let mut oy = -(th as i32) + mh;
-        while oy <= screen_hp.h as i32 - mh {
-            let mut ox = -(tw as i32) + mw;
-            while ox <= screen_hp.w as i32 - mw {
-                if let Some(r) = zncc_at(screen_hp, &tg, ox, oy, min_n) {
-                    let sc = apply_polarity(r, polarity);
-                    if best.as_ref().map(|b| sc > b.score).unwrap_or(true) {
-                        best = Some(WorldLock {
-                            source,
-                            route_idx,
-                            f,
-                            ox: ox as f32 / sw,
-                            oy: oy as f32 / sh,
-                            score: sc,
-                            signed: r,
-                        });
-                    }
-                }
-                ox += step;
+        let xs = (-(tw as i32) + mw, screen_hp.w as i32 - mw);
+        let ys = (-(th as i32) + mh, screen_hp.h as i32 - mh);
+        if let Some((score, signed, x, y)) = world_peak(screen_hp, &tg, xs, ys, step, min_n, polarity) {
+            if best.as_ref().is_none_or(|b| score > b.score) {
+                best = Some(WorldLock {
+                    source,
+                    route_idx,
+                    f,
+                    ox: x as f32 / sw,
+                    oy: y as f32 / sh,
+                    score,
+                    signed,
+                });
             }
-            oy += step;
         }
     }
     best
@@ -549,24 +620,13 @@ fn refine_world(shp: &Grid, lock: &WorldLock, scale_span: f32, scale_steps: usiz
         if xs.is_empty() || ys.is_empty() { continue; }
         let (offset_x,offset_y) = (xs.start as i32-pad_x as i32,ys.start as i32-pad_y as i32);
         let tg = high_pass(&resample_window(width,height,data,fw,fh,xs,ys),5);
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                let ox = base_ox + dx;
-                let oy = base_oy + dy;
-                if let Some(r) = zncc_at(shp, &tg, ox+offset_x, oy+offset_y, min_n) {
-                    let sc = apply_polarity(r, polarity);
-                    if best.as_ref().map(|b| sc > b.score).unwrap_or(true) {
-                        best = Some(WorldLock {
-                            source: lock.source,
-                            route_idx: lock.route_idx,
-                            f,
-                            ox: ox as f32 / sw,
-                            oy: oy as f32 / sh,
-                            score: sc,
-                            signed: r,
-                        });
-                    }
-                }
+        let x = base_ox + offset_x;
+        let y = base_oy + offset_y;
+        if let Some((score, signed, ox, oy)) = world_peak(shp, &tg,
+            (x-radius,x+radius), (y-radius,y+radius), 1, min_n, polarity) {
+            if best.as_ref().is_none_or(|b| score > b.score) {
+                best = Some(WorldLock { source: lock.source, route_idx: lock.route_idx, f,
+                    ox: (ox-offset_x) as f32/sw, oy: (oy-offset_y) as f32/sh, score, signed });
             }
         }
     }
@@ -754,16 +814,53 @@ pub(crate) fn search_world_cancellable(screen_img: &RgbaImage, candidates: &[usi
 pub const WORLD_ACCEPT: f32 = 0.42;
 pub const WORLD_MARGIN: f32 = 0.035;
 
-fn search_world_view(screen_img: &RgbaImage, candidates: &[usize], polarity: i8, cancel: &AtomicBool, scale_peaks: &mut Vec<WorldLock>) -> Option<WorldSearchResult> {
-    let contrast = search_world_plane(screen_img, candidates, polarity, TerrainSource::TrailContrast, cancel, scale_peaks);
-    if contrast.as_ref().is_some_and(|r| r.best.score >= 0.60 && r.best.score - r.runner_up >= WORLD_MARGIN) {
+fn search_world_view(
+    screen_img: &RgbaImage,
+    candidates: &[usize],
+    polarity: i8,
+    cancel: &AtomicBool,
+    scale_peaks: &mut Vec<WorldLock>,
+) -> Option<WorldSearchResult> {
+    let aspect = screen_img.width() as f32 / screen_img.height() as f32;
+    let s = image_to_grid(screen_img, COARSE_W.max((30.0 * aspect).round() as usize), None);
+    let coarse = high_pass(&s, 2);
+    if coarse.valid_count() < (coarse.w * coarse.h) as f32 * 0.25 {
+        return None;
+    }
+    if cancel.load(Ordering::Relaxed) || candidates.is_empty() { return None; }
+    let fine = fine_world_grid(screen_img);
+    if let Some(result) = terrain_index::locate(screen_img, &fine, candidates, polarity, cancel) {
+        return Some(result);
+    }
+    let viewport = viewport_candidates(&coarse, aspect, candidates, polarity, cancel);
+    if let Some(result) = match_viewport(&fine, &viewport, polarity, cancel) {
+        return Some(result);
+    }
+    let search = |source, peaks: &mut Vec<WorldLock>| {
+        search_world_plane(
+            &coarse, &fine, aspect, candidates, polarity, source, cancel, peaks, &viewport,
+        )
+    };
+    let contrast = search(TerrainSource::TrailContrast, scale_peaks);
+    if contrast
+        .as_ref()
+        .is_some_and(|r| r.best.score >= 0.60 && r.best.score - r.runner_up >= WORLD_MARGIN)
+    {
         return contrast;
     }
-    let guide = search_world_plane(screen_img, candidates, polarity, TerrainSource::Luminance, cancel, scale_peaks);
+    let guide = search(TerrainSource::Luminance, scale_peaks);
     match (contrast, guide) {
         (Some(a), Some(b)) => {
-            let (mut winner, other) = if a.best.score >= b.best.score { (a, b) } else { (b, a) };
-            let rival = if winner.best.route_idx == other.best.route_idx { other.runner_up } else { other.best.score };
+            let (mut winner, other) = if a.best.score >= b.best.score {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let rival = if winner.best.route_idx == other.best.route_idx {
+                other.runner_up
+            } else {
+                other.best.score
+            };
             winner.runner_up = winner.runner_up.max(rival);
             Some(winner)
         }
@@ -771,68 +868,242 @@ fn search_world_view(screen_img: &RgbaImage, candidates: &[usize], polarity: i8,
     }
 }
 
-fn search_world_plane(screen_img: &RgbaImage, candidates: &[usize], polarity: i8, source: TerrainSource, cancel: &AtomicBool, scale_peaks: &mut Vec<WorldLock>) -> Option<WorldSearchResult> {
+// At ordinary zoom, the visible map often occupies most of the client.
+// Check every route at these scales first. Require a strong, distinct match
+// across the full frame before skipping the wider search.
+const VIEWPORT_SCALES: std::ops::RangeInclusive<f32> = 0.65..=1.55;
+
+fn viewport_candidates(
+    coarse: &Grid,
+    aspect: f32,
+    candidates: &[usize],
+    polarity: i8,
+    cancel: &AtomicBool,
+) -> Vec<WorldLock> {
+    let scales: Vec<_> = plane_scales(TerrainSource::Luminance)
+        .into_iter()
+        .filter(|f| VIEWPORT_SCALES.contains(f))
+        .map(|scale| scale * (1.6 / aspect).min(1.0))
+        .collect();
+    let valid = coarse.valid_count();
+    let mut coarse_poses = world_jobs(candidates, cancel, |&route| {
+        best_world_for_route(
+            coarse,
+            valid,
+            route,
+            &scales,
+            2,
+            TerrainSource::Luminance,
+            polarity,
+            cancel,
+        )
+    });
+    coarse_poses.sort_by(|a, b| b.score.total_cmp(&a.score));
+    coarse_poses
+}
+
+fn match_viewport(
+    fine: &Grid,
+    poses: &[WorldLock],
+    polarity: i8,
+    cancel: &AtomicBool,
+) -> Option<WorldSearchResult> {
+    let mut verified = world_jobs(&poses[..poses.len().min(4)], cancel, |lock| {
+        refine_world(fine, lock, 0.09, 11, 6, polarity, cancel).map(|p| score_world_coverage(p, fine))
+    });
+    verified.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let runner_up = verified.get(1).map_or(0., |p| p.score);
+    let best = verified.into_iter().next()?;
+    if best.score >= 0.80 && best.score - runner_up >= 0.10 && !cancel.load(Ordering::Relaxed) {
+        Some(WorldSearchResult { best, runner_up })
+    } else {
+        None
+    }
+}
+
+fn search_world_plane(
+    shp: &Grid,
+    fine: &Grid,
+    aspect: f32,
+    candidates: &[usize],
+    polarity: i8,
+    source: TerrainSource,
+    cancel: &AtomicBool,
+    scale_peaks: &mut Vec<WorldLock>,
+    viewport: &[WorldLock],
+) -> Option<WorldSearchResult> {
     if candidates.is_empty() || cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let aspect = screen_img.width() as f32 / screen_img.height() as f32;
-    let s = image_to_grid(screen_img, COARSE_W.max((30.0 * aspect).round() as usize), None);
-    let shp = high_pass(&s, 2);
     let valid = shp.valid_count();
-    if valid < (shp.w * shp.h) as f32 * 0.25 {
-        return None;
-    }
-    let mut levels = world_scales();
-    // Textured terrain has narrower correlation peaks between adjacent zoom levels.
-    if source == TerrainSource::Luminance {
-        let intermediate: Vec<_> = levels.windows(2).map(|s| (s[0] * s[1]).sqrt()).collect();
-        levels.extend(intermediate);
-    }
-    let scales: Vec<_> = levels.into_iter()
-        .map(|scale| scale * (1.6 / aspect).min(1.0))
+    let levels = plane_scales(source);
+    let factor = (1.6 / aspect).min(1.0);
+    let scales: Vec<_> = levels.iter().map(|scale| scale * factor).collect();
+    // Only the overview needs the individual viewport peaks again. Regional
+    // searches can merge their best viewport fit with the outer scales.
+    let outer_scales: Vec<_> = levels
+        .into_iter()
+        .filter(|level| !VIEWPORT_SCALES.contains(level))
+        .map(|level| level * factor)
         .collect();
-
-    let fine = fine_world_grid(screen_img);
     let mut tasks = Vec::new();
     for &ri in candidates {
-        let group = if templates()[ri].id == OVERVIEW_ID { 1 }
-            else if source == TerrainSource::TrailContrast { 5 } else { scales.len() };
-        tasks.extend(scales.chunks(group).map(|band| (ri,band)));
+        let overview = templates()[ri].id == OVERVIEW_ID;
+        let levels = if !overview && source == TerrainSource::Luminance {
+            &outer_scales
+        } else {
+            &scales
+        };
+        tasks.extend(levels.chunks(if overview { 1 } else { 5 }).map(|band| (ri, band)));
     }
-    let poses = world_jobs(&tasks,cancel,|&(ri,band)| {
-        let lock = best_world_for_route(&shp, valid, ri, band, 2, source, polarity, cancel)?;
+    let mut poses = world_jobs(&tasks, cancel, |&(ri, band)| {
+        let lock = best_world_for_route(shp, valid, ri, band, 2, source, polarity, cancel)?;
         if templates()[ri].id == OVERVIEW_ID {
-            refine_world(&fine, &lock, 0.09, 11, 5, polarity, cancel)
+            refine_world(fine, &lock, 0.09, 11, 5, polarity, cancel)
         } else {
             Some(lock)
         }
     });
+    let regional = |p: &&WorldLock| templates()[p.route_idx].id != OVERVIEW_ID;
     if source == TerrainSource::TrailContrast {
-        scale_peaks.extend(poses.iter().filter(|p| templates()[p.route_idx].id != OVERVIEW_ID).cloned());
+        scale_peaks.extend(poses.iter().filter(regional).cloned());
+    } else {
+        poses.extend(viewport.iter().filter(regional).cloned());
     }
-    // The overview competes once, using its strongest per-scale pose.
-    let mut sorted: Vec<_> = candidates.iter().filter_map(|&ri| poses.iter()
-        .filter(|p| p.route_idx == ri).max_by(|a,b| a.score.total_cmp(&b.score)).cloned()).collect();
-    sorted.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    // Refine the top two as usual. Include third/fourth place when their
-    // coarse scores are within the ambiguity margin of the leader.
-    let leader = sorted.first()?.score;
-    let count = 2 + sorted.iter().skip(2).take(2)
-        .take_while(|lock| leader - lock.score <= WORLD_MARGIN).count();
-    let overview = sorted.iter().skip(count).find(|lock| templates()[lock.route_idx].id == OVERVIEW_ID);
-    let mut refined: Vec<_> = sorted.iter().take(count).chain(overview)
-        .filter_map(|lock| refine_world(&fine, lock, 0.09, 11, 6, polarity, cancel))
-        .map(|lock| score_world_coverage(lock, &fine))
+    let mut sorted: Vec<_> = candidates
+        .iter()
+        .filter_map(|&ri| {
+            poses
+                .iter()
+                .filter(|p| p.route_idx == ri)
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+                .cloned()
+        })
         .collect();
+    sorted.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let leader = sorted.first().map_or(0., |p| p.score);
+    let count = 2 + sorted
+        .iter()
+        .skip(2)
+        .take(2)
+        .take_while(|lock| leader - lock.score <= WORLD_MARGIN)
+        .count();
+    let overview = sorted
+        .iter()
+        .skip(count)
+        .find(|lock| templates()[lock.route_idx].id == OVERVIEW_ID);
+    let finalists: Vec<_> = sorted.iter().take(count).chain(overview).collect();
+    let mut refined = world_jobs(&finalists, cancel, |lock| {
+        refine_world(fine, lock, 0.09, 11, 6, polarity, cancel)
+            .map(|pose| score_world_coverage(pose, fine))
+    });
     refined.sort_by(|a, b| b.score.total_cmp(&a.score));
     let runner_up = refined.get(1).map_or(0.0, |lock| lock.score);
-    Some(WorldSearchResult { best: refined.into_iter().next()?, runner_up })
+    Some(WorldSearchResult {
+        best: refined.into_iter().next()?,
+        runner_up,
+    })
+}
+
+// Cache only verified positions. Re-sample live pixels on every lookup and
+// periodically force a full registration even when the samples are identical.
+struct VerifiedView {
+    frame: (u32, u32),
+    sample: [u32; 80 * 48],
+    pose: WorldLock,
+    time: std::time::Instant,
+}
+
+impl VerifiedView {
+    fn pixels(img: &RgbaImage) -> [u32; 80 * 48] {
+        std::array::from_fn(|i| {
+            let x = (i % 80 * 2 + 1) as u32 * img.width() / 160;
+            let y = (i / 80 * 2 + 1) as u32 * img.height() / 96;
+            u32::from_le_bytes(img.get_pixel(x, y).0)
+        })
+    }
+}
+
+thread_local! {
+    static LAST_VIEW: std::cell::RefCell<Option<Box<VerifiedView>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn track_world(screen_img: &RgbaImage, lock: &WorldLock, polarity: i8) -> Option<WorldLock> {
+    track_predicted(screen_img, lock, polarity, None)
+}
+
+pub(crate) fn track_predicted(
+    screen_img: &RgbaImage,
+    lock: &WorldLock,
+    polarity: i8,
+    velocity: Option<(f32, f32)>,
+) -> Option<WorldLock> {
+    if screen_img.width() == 0 || screen_img.height() == 0 {
+        return None;
+    }
+    let sample = VerifiedView::pixels(screen_img);
+    let cached = LAST_VIEW.with_borrow(|last| {
+        let entry = last.as_ref()?;
+        let p = &entry.pose;
+        (entry.frame == screen_img.dimensions()
+            && p.route_idx == lock.route_idx
+            && p.source == lock.source
+            && (p.ox, p.oy, p.f) == (lock.ox, lock.oy, lock.f)
+            && apply_polarity(p.signed, polarity) >= WORLD_ACCEPT
+            && entry.time.elapsed() < std::time::Duration::from_millis(250)
+            && entry.sample == sample)
+            .then(|| p.clone())
+    });
+    if cached.is_some() {
+        return cached;
+    }
+    let pose = track_live(screen_img, lock, polarity, velocity)?;
+    if pose.score >= WORLD_ACCEPT {
+        LAST_VIEW.with_borrow_mut(|last| {
+            let entry = VerifiedView {
+                frame: screen_img.dimensions(),
+                sample,
+                pose: pose.clone(),
+                time: std::time::Instant::now(),
+            };
+            if let Some(previous) = last {
+                **previous = entry;
+            } else {
+                *last = Some(Box::new(entry));
+            }
+        });
+    }
+    Some(pose)
 }
 
 /// Track small motions locally; a wheel step can scale around any point in the viewport.
-pub fn track_world(screen_img: &RgbaImage, lock: &WorldLock, polarity: i8) -> Option<WorldLock> {
+fn track_live(
+    screen_img: &RgbaImage,
+    lock: &WorldLock,
+    polarity: i8,
+    velocity: Option<(f32, f32)>,
+) -> Option<WorldLock> {
     let fine = fine_world_grid(screen_img);
     let cancel = AtomicBool::new(false);
+    // Recheck the existing transform before searching neighbouring scales.
+    // A strong, stationary fit needs no pan or zoom sweep.
+    if let Some(pose) = refine_world(&fine, lock, 0., 1, 0, polarity, &cancel)
+        .filter(|p| p.score >= 0.88 && p.score >= lock.score * 0.99)
+    {
+        return Some(pose);
+    }
+    if let Some((dx, dy)) = velocity {
+        let predicted = WorldLock {
+            ox: lock.ox + dx,
+            oy: lock.oy + dy,
+            ..lock.clone()
+        };
+        if let Some(pose) = refine_world(&fine, &predicted, 0., 1, 2, polarity, &cancel)
+            .filter(|p| p.score >= 0.80 && p.score >= lock.score * 0.95)
+        {
+            return Some(pose);
+        }
+    }
     let local = refine_world(&fine, lock, 0.035, 5, 5, polarity, &cancel);
     if local.as_ref().is_some_and(|p| {
         p.score >= WORLD_ACCEPT.max(lock.score * 0.8) && (p.f / lock.f - 1.0).abs() < 0.032
@@ -909,14 +1180,18 @@ impl MiniLock {
 
 /// Build a circular-weighted patch (pw x pw) from the minimap capture.
 fn minimap_patch(mm_img: &RgbaImage, pw: usize) -> Grid {
+    masked_patch(mm_img, pw, 0.10)
+}
+
+fn masked_patch(mm_img: &RgbaImage, pw: usize, inner: f32) -> Grid {
     let mut g = image_to_grid(mm_img, pw, Some(pw));
     let c = pw as f32 * 0.5;
     let r_out = pw as f32 * 0.44;
-    let r_in = (pw as f32 * 0.10).max(1.5);
+    let r_in = (pw as f32 * inner).max(1.5);
     for y in 0..pw {
         for x in 0..pw {
-            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
-            if d > r_out || d < r_in {
+            let d2 = (x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2);
+            if d2 > r_out * r_out || d2 < r_in * r_in {
                 g.m[y * pw + x] = 0.0;
             }
         }
@@ -997,15 +1272,34 @@ fn slide_patch(t_hp: &Grid, patch_hp: &Grid, x_range: (i32, i32), y_range: (i32,
     let mut best: Option<(f32, f32, i32, i32)> = None;
     let x_end = x_range.1.min(t_hp.w as i32 - patch_hp.w as i32);
     let y_end = y_range.1.min(t_hp.h as i32 - patch_hp.h as i32);
-    for oy in (y_range.0.max(0)..=y_end).step_by(step as usize) {
-        let mut record = |ox, total: f64, total_sq: f64, cross: f64| {
-            let terrain_variance = n*total_sq - total*total;
-            if terrain_variance > 1e-9 {
-                let r = ((n*cross - sum*total) / (variance*terrain_variance).sqrt()) as f32;
-                let sc = apply_polarity(r, polarity);
-                if best.is_none_or(|b| sc > b.0) { best = Some((sc, r, ox, oy)); }
+    let mut record = |ox, oy, total: f64, total_sq: f64, cross: f64| {
+        let terrain_variance = n * total_sq - total * total;
+        if terrain_variance > 1e-9 {
+            let r = ((n * cross - sum * total) / (variance * terrain_variance).sqrt()) as f32;
+            let sc = apply_polarity(r, polarity);
+            if best.is_none_or(|b| sc > b.0) {
+                best = Some((sc, r, ox, oy));
             }
-        };
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(peaks) = correlation::shortlist(
+        t_hp,
+        &samples,
+        (x_range.0.max(0), x_end),
+        (y_range.0.max(0), y_end),
+        step,
+        polarity,
+    ) {
+        for (x, y) in peaks {
+            let base = y as usize * t_hp.w + x as usize;
+            let ([total], [sq], [cross]) = moments::<1, 1>(&t_hp.v[base..], &samples);
+            record(x, y, total, sq, cross);
+        }
+        return best;
+    }
+    for oy in (y_range.0.max(0)..=y_end).step_by(step as usize) {
+        let mut record = |x, total, sq, cross| record(x, oy, total, sq, cross);
         let row = oy as usize * t_hp.w;
         let mut x = x_range.0.max(0);
         while x+3*step <= x_end && (step == 1 || step == 2) {

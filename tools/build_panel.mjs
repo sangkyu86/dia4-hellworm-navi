@@ -15,7 +15,7 @@ const css = files.find(file => file.fileName.endsWith('.css')).source;
 const html = `<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><meta name="color-scheme" content="dark">
 <style>${css}
 body{background:#0b1120!important;color-scheme:dark}
-aside{width:100%;top:0!important;border-radius:0!important}
+aside{width:100%;top:0!important;left:0!important;border-radius:0!important}
 aside>div:first-child{justify-content:space-between}
 select{max-width:245px}
 </style><div id="root"></div><script>${js.replace(/<\/script/gi, '<\\/script')}</script></html>`;

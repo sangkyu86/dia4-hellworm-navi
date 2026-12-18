@@ -23,6 +23,7 @@ pub struct Menu {
     pub overview: bool,
     pub page: Page,
     pub dpi: u32,
+    status_width: i32,
     focus: usize,
     pressed: Option<usize>,
 }
@@ -67,13 +68,14 @@ impl Menu {
             overview: false,
             page: Page::Settings,
             dpi: 96,
+            status_width: 0,
             focus: 0,
             pressed: None,
         }
     }
     pub fn size(&self) -> (i32, i32) {
         if !self.open {
-            return (440, 32);
+            return (self.status_width, 26);
         }
         let h = match self.page {
             Page::Settings => {
@@ -251,6 +253,32 @@ impl Menu {
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 
+    pub fn measure_status(&mut self) {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                self.status_width = 320;
+                return;
+            }
+            let font = menu_font(self.dpi);
+            let previous = SelectObject(dc, font);
+            let mut r = rect(0, 0, 0, 0);
+            DrawTextW(
+                dc,
+                wide(&self.status).as_ptr(),
+                -1,
+                &mut r,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            // Two 7px margins, a 10px gap and a small shortcut hint.
+            self.status_width =
+                ((r.right * 96 + self.dpi as i32 - 1) / self.dpi as i32 + 24 + 22).min(440);
+            SelectObject(dc, previous);
+            DeleteObject(font);
+            DeleteDC(dc);
+        }
+    }
+
     pub unsafe fn paint(&self, dc: HDC) {
         let (w, h) = self.size();
         let saved = SaveDC(dc);
@@ -272,29 +300,14 @@ impl Menu {
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align,
             );
         };
-        let font = CreateFontW(
-            -14,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            wide("Malgun Gothic").as_ptr(),
-        );
+        let font = menu_font(96);
         SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
         fill(rect(0, 0, w, h), BG);
         match self.page {
             Page::Settings => {
-                label(rect(14, 2, w - 145, 30), &self.status, TEXT, DT_LEFT);
                 if self.open {
+                    label(rect(14, 2, w - 145, 30), &self.status, TEXT, DT_LEFT);
                     fill(rect(12, 37, w - 24, 1), 0x334155);
                     if self.pickers {
                         label(rect(14, 44, 44, 28), "순환로", MUTED, DT_LEFT);
@@ -302,7 +315,8 @@ impl Menu {
                     }
                     label(rect(0, h - 30, w, 25), "제작. sangkyu86", MUTED, DT_CENTER);
                 } else {
-                    label(rect(w - 92, 2, 80, 28), "F9 설정", MUTED, DT_RIGHT);
+                    label(rect(7, 0, w - 46, h), &self.status, TEXT, DT_LEFT);
+                    label(rect(w - 29, 0, 22, h), "F9", MUTED, DT_RIGHT);
                 }
             }
             Page::Routes | Page::Modes => label(
@@ -343,4 +357,23 @@ impl Menu {
         RestoreDC(dc, saved);
         DeleteObject(font);
     }
+}
+
+unsafe fn menu_font(dpi: u32) -> HFONT {
+    CreateFontW(
+        -((14 * dpi as i32 + 48) / 96),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        ANTIALIASED_QUALITY as u32,
+        0,
+        wide("Malgun Gothic").as_ptr(),
+    )
 }

@@ -26,11 +26,11 @@ export function ToolbarView({ routeName, status, isLocked, pickers, choice, rout
   }, [confirmRequest]);
 
   return (
-    <aside className="fixed left-1/2 top-2 z-50 -translate-x-1/2 rounded-md bg-slate-950/85 px-3 py-1.5 text-xs text-slate-100">
+    <aside className={`fixed left-2 top-2 z-50 rounded-md text-xs text-slate-100 ${isLocked ? 'bg-slate-950/50 px-2 py-1' : 'bg-slate-950/85 px-3 py-1.5'}`}>
       <div className="flex items-center gap-3 whitespace-nowrap">
         {routeName && <strong className="text-amber-300">{routeName}</strong>}
         <span role="status">{status}</span>
-        {isLocked ? <span className="text-slate-400">F9 설정</span> :
+        {isLocked ? <span className="text-slate-300" title="F9 설정">F9</span> :
           <button onClick={onClose} className="text-amber-300">설정 닫기 (F9)</button>}
       </div>
       {!isLocked && (
