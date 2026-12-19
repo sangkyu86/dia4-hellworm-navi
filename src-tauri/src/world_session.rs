@@ -19,7 +19,7 @@ mod tests {
     #[test]
     fn closing_tab_discards_a_late_result_and_cancels_the_job() {
         let mut session = WorldSession::new();
-        let frame = RgbaImage::new(480, 320);
+        let frame = Arc::new(RgbaImage::new(480, 320));
         let cancel = Arc::new(AtomicBool::new(false));
         let (reply, receive) = mpsc::channel();
         session.pending = Some(Pending {
@@ -41,7 +41,7 @@ mod tests {
 
     #[test]
     fn preference_reordering_keeps_a_pending_search_but_restriction_cancels_it() {
-        let frame = RgbaImage::new(480, 320);
+        let frame = Arc::new(RgbaImage::new(480, 320));
         let mut session = WorldSession::new();
         let cancel = Arc::new(AtomicBool::new(false));
         let (_reply, receive) = mpsc::channel();
@@ -97,6 +97,7 @@ mod tests {
                 let top = (h as f32 * (0.28 * (1.0 - scale) - 0.01 * step as f32)).round() as i64;
                 let mut frame = RgbaImage::from_pixel(w, h, Rgba([18, 18, 18, 255]));
                 imageops::overlay(&mut frame, &scaled, left, top);
+                let frame = Arc::new(frame);
                 if step == 0 {
                     let deadline = Instant::now() + Duration::from_secs(8);
                     while session.locate(&frame, &[route]).is_none() {
@@ -128,7 +129,7 @@ mod tests {
         .unwrap()
         .into_rgba8();
         let pose = automatch::search_world(&frame, &[route], 0).unwrap().best;
-        let blank = RgbaImage::new(frame.width(), frame.height());
+        let blank = Arc::new(RgbaImage::new(frame.width(), frame.height()));
         for gameplay in [true, false] {
             let mut session = WorldSession::new();
             session.routes.push(route);
@@ -226,13 +227,13 @@ fn region_label(frame: &RgbaImage) -> RgbaImage {
 }
 
 struct Reading {
-    frame: RgbaImage,
+    frame: Arc<RgbaImage>,
     terrain: Option<WorldSearchResult>,
     label: Option<(RgbaImage, Option<String>)>,
 }
 
 struct Request {
-    frame: RgbaImage,
+    frame: Arc<RgbaImage>,
     routes: Vec<usize>,
     cancel: Arc<AtomicBool>,
     reply: mpsc::Sender<Reading>,
@@ -264,7 +265,7 @@ pub(super) struct WorldSession {
     previous: Option<Confirmed>,
     velocity: Option<(f32, f32)>,
     misses: u8,
-    rejected: Option<(MapView, Instant, RgbaImage)>,
+    rejected: Option<(MapView, Instant, Arc<RgbaImage>)>,
     routes: Vec<usize>,
     pub score: f32,
     pub text: Option<String>,
@@ -278,7 +279,6 @@ impl WorldSession {
         std::thread::Builder::new()
             .name("d4-tab-registration".into())
             .spawn(move || {
-                automatch::terrain_index::warm_up();
                 let mut last_label = None;
                 while let Ok(job) = recv.recv() {
                     let terrain = automatch::search_world_cancellable(
@@ -363,7 +363,7 @@ impl WorldSession {
             .map(|last| &last.pose)
     }
 
-    pub fn locate(&mut self, frame: &RgbaImage, routes: &[usize]) -> Option<&WorldLock> {
+    pub fn locate(&mut self, frame: &Arc<RgbaImage>, routes: &[usize]) -> Option<&WorldLock> {
         if self.routes != routes {
             // Pinning a recognized route puts it first on the next UI update.
             // The pending comparison still covers exactly the same candidates.
@@ -484,7 +484,7 @@ impl WorldSession {
         if self
             .send
             .try_send(Request {
-                frame: frame.clone(),
+                frame: Arc::clone(frame),
                 routes: routes.to_vec(),
                 cancel: cancel.clone(),
                 reply,

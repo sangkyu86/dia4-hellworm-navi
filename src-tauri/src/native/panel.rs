@@ -23,6 +23,7 @@ use wry::{WebContext, WebView, WebViewBuilder};
 pub const CLOSE: u16 = 101;
 pub const ROUTE: u16 = 102;
 pub const MODE: u16 = 103;
+pub const EXTRA: u16 = 104;
 pub const ASK_EXIT: u16 = 105;
 pub const EXIT: u16 = 106;
 pub const READY: u16 = 107;
@@ -160,6 +161,8 @@ fn create_web(hwnd: HWND) -> Option<WebView> {
                     Ok(i) => (ROUTE, i),
                     Err(_) => return,
                 },
+                ("extra", Some("0")) => (EXTRA, 0),
+                ("extra", Some("1")) => (EXTRA, 1),
                 ("mode", Some("0")) => (MODE, 0),
                 ("mode", Some("1")) => (MODE, 1),
                 _ => return,
@@ -337,6 +340,7 @@ impl Panel {
                 || m.status != status
                 || m.choice != choice
                 || m.overview != opt.sanctuary
+                || m.show_extra == opt.hide_extra
                 || m.dpi != dpi
                 || shown != self.shown;
             if m.status != status {
@@ -355,9 +359,10 @@ impl Panel {
             m.pickers = pickers;
             m.choice = choice;
             m.overview = opt.sanctuary;
+            m.show_extra = !opt.hide_extra;
             m.dpi = dpi;
         }
-        if shown && open && !self.tried {
+        if shown && open && !self.tried && !dia4_overlay_lib::resources::light() {
             self.tried = true;
             self.web = create_web(self.hwnd);
         }
@@ -443,7 +448,7 @@ impl Panel {
                     .collect();
                 let state = serde_json::json!({"status":status, "routeName":"", "isLocked":false,
                     "pickers":pickers, "routes":routes, "choice": if choice == 0 { String::new() } else { choice.to_string() },
-                    "overview":opt.sanctuary, "confirmRequest":self.confirm, "epoch":self.epoch});
+                    "showExtra":!opt.hide_extra, "overview":opt.sanctuary, "confirmRequest":self.confirm, "epoch":self.epoch});
                 let _ = web.evaluate_script(&format!("window.updateToolbar({state})"));
             }
             unsafe {

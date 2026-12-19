@@ -77,7 +77,11 @@ impl Surface {
             }
             let stride = self.width * 4;
             let rows = std::slice::from_raw_parts(self.pixels.as_ptr(), stride * h as usize);
-            let mut rgba = Vec::with_capacity(w as usize * h as usize);
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(w as usize * h as usize).map_err(|_| {
+                crate::resources::reduce_load();
+                "화면 캡처 메모리 부족".to_string()
+            })?;
             for row in rows.chunks_exact(stride) {
                 let (pixels, _) = row[..w as usize * 4].as_chunks::<4>();
                 rgba.extend(pixels.iter().map(|&[b, g, r, _]| [r, g, b, 255]));
@@ -100,10 +104,15 @@ impl Drop for Surface {
     }
 }
 
+thread_local! { static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) }; }
+
+pub(crate) fn release_capture() {
+    SURFACE.with_borrow_mut(|cached| *cached = None);
+}
+
 /// A thread owns one reusable top-down DIB. Smaller captures use only its
 /// upper-left rectangle, even when switching between the HUD and a full map.
 pub fn capture_screen_roi(x: i32, y: i32, width: i32, height: i32) -> Result<RgbaImage, String> {
-    thread_local! { static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) }; }
     let (w, h) = (width.max(1), height.max(1));
     let screen = unsafe { GetDC(None) };
     if screen.0.is_null() {
@@ -114,6 +123,7 @@ pub fn capture_screen_roi(x: i32, y: i32, width: i32, height: i32) -> Result<Rgb
             .as_ref()
             .is_none_or(|s| s.width < w as usize || s.height < h as usize)
         {
+            *cached = None;
             *cached = Some(Surface::new(screen, w, h)?);
         }
         let result = cached.as_mut().unwrap().read(screen, x, y, w, h);

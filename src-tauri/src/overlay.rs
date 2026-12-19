@@ -1,4 +1,64 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CAPTURE_WARNING: AtomicBool = AtomicBool::new(false);
+
+pub fn capture_warning() -> bool {
+    CAPTURE_WARNING.load(Ordering::Relaxed)
+}
+
+// Display affinity is a best-effort compositor request. Window styles and
+// position must still succeed: a non-click-through layer would block the game.
+#[cfg(windows)]
+fn apply_flags(
+    style: impl FnOnce() -> Result<(), String>,
+    affinity: impl FnOnce() -> Result<(), windows::core::Error>,
+    degraded: impl FnOnce(i32),
+) -> Result<(), String> {
+    style()?;
+    if let Err(err) = affinity() {
+        degraded(err.code().0);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn affinity_failed(hr: i32) {
+    if matches!(hr as u32, 0x80070008 | 0x8007000e | 0x800705aa | 0x800705af) {
+        crate::resources::reduce_load();
+    }
+    if !CAPTURE_WARNING.swap(true, Ordering::Relaxed) {
+        eprintln!("Overlay capture exclusion unavailable (0x{hr:08X})");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn compositor_out_of_memory_is_nonfatal_but_input_style_failure_is_not() {
+        let hr = 0x80070008u32 as i32;
+        let mut observed = None;
+        let result = apply_flags(
+            || Ok(()),
+            || {
+                Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    hr,
+                )))
+            },
+            |code| observed = Some(code),
+        );
+        assert!(result.is_ok());
+        assert_eq!(observed, Some(hr));
+        assert!(apply_flags(
+            || Err("invalid window".into()),
+            || unreachable!(),
+            |_| unreachable!()
+        )
+        .is_err());
+        assert!(apply_flags(|| Ok(()), || Ok(()), |_| unreachable!()).is_ok());
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,18 +79,23 @@ mod win_impl {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetAncestor, GA_ROOTOWNER, GetClientRect, GetForegroundWindow, GetSystemMetrics,
-        GetWindowLongPtrW, GetWindowTextW, IsIconic, IsWindowVisible, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        EnumWindows, FindWindowW, GetAncestor, GetClientRect, GetForegroundWindow,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, IsIconic, IsWindowVisible,
+        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, GA_ROOTOWNER, GWL_EXSTYLE,
+        HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn apply_overlay_flags(raw_hwnd: isize, click_through: bool, exclude_from_capture: bool) -> Result<(), String> {
+    pub fn apply_overlay_flags(
+        raw_hwnd: isize,
+        click_through: bool,
+        exclude_from_capture: bool,
+    ) -> Result<(), String> {
         unsafe {
             let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
             let cur_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -41,23 +106,47 @@ mod win_impl {
                 new_style &= !(WS_EX_TRANSPARENT.0 as isize);
                 new_style &= !(WS_EX_NOACTIVATE.0 as isize);
             }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER,
-            );
-            let affinity = if exclude_from_capture {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                windows::Win32::UI::WindowsAndMessaging::WDA_NONE
-            };
-            SetWindowDisplayAffinity(hwnd, affinity)
-                .map_err(|e| format!("SetWindowDisplayAffinity failed: {e}"))
+            super::apply_flags(
+                || {
+                    if cur_style != new_style {
+                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+                        let mask =
+                            (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0) as isize;
+                        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) ^ new_style) & mask != 0 {
+                            return Err("오버레이 창의 클릭 통과 설정에 실패했습니다.".into());
+                        }
+                    }
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER,
+                    )
+                    .map_err(|e| format!("SetWindowPos: {e}"))
+                },
+                || {
+                    let affinity = if exclude_from_capture {
+                        WDA_EXCLUDEFROMCAPTURE
+                    } else {
+                        windows::Win32::UI::WindowsAndMessaging::WDA_NONE
+                    };
+                    let mut current = 0;
+                    if windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity(
+                        hwnd,
+                        &mut current,
+                    )
+                    .is_ok()
+                        && current == affinity.0
+                    {
+                        return Ok(());
+                    }
+                    SetWindowDisplayAffinity(hwnd, affinity)
+                },
+                super::affinity_failed,
+            )
         }
     }
 
@@ -118,10 +207,7 @@ mod win_impl {
                     matched_hwnd: None,
                     matched_title: String::new(),
                 };
-                let _ = EnumWindows(
-                    Some(enum_proc),
-                    LPARAM(&mut ctx as *mut SearchCtx as isize),
-                );
+                let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut SearchCtx as isize));
                 if let Some(h) = ctx.matched_hwnd {
                     target_hwnd = Some(h);
                     title_str = ctx.matched_title;
@@ -133,7 +219,9 @@ mod win_impl {
                 // the desktop or open the standalone map while it is minimized.
                 if IsIconic(hwnd).as_bool() {
                     return WindowRectInfo {
-                        found: true, is_foreground: false, window_title: title_str,
+                        found: true,
+                        is_foreground: false,
+                        window_title: title_str,
                         ..primary_screen_rect()
                     };
                 }
@@ -148,8 +236,11 @@ mod win_impl {
                     let h = (client_rect.bottom - client_rect.top).max(1);
                     let fg = GetForegroundWindow();
                     let overlay_fg = overlay_raw_hwnd
-                        .map(|oh| !fg.0.is_null() && GetAncestor(fg,GA_ROOTOWNER)
-                            == GetAncestor(HWND(oh as *mut core::ffi::c_void),GA_ROOTOWNER))
+                        .map(|oh| {
+                            !fg.0.is_null()
+                                && GetAncestor(fg, GA_ROOTOWNER)
+                                    == GetAncestor(HWND(oh as *mut core::ffi::c_void), GA_ROOTOWNER)
+                        })
                         .unwrap_or(false);
                     let is_fg = (fg.0 == hwnd.0) || overlay_fg;
 
@@ -170,7 +261,11 @@ mod win_impl {
     }
 }
 
-pub fn apply_overlay_flags(raw_hwnd: isize, click_through: bool, exclude_from_capture: bool) -> Result<(), String> {
+pub fn apply_overlay_flags(
+    raw_hwnd: isize,
+    click_through: bool,
+    exclude_from_capture: bool,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         win_impl::apply_overlay_flags(raw_hwnd, click_through, exclude_from_capture)

@@ -178,7 +178,9 @@ impl Interface {
             self.visible,
         );
         self.renderer.update(self.layer, &self.atlas, scene)?;
-        let status = if standalone {
+        let status = if self.open && !standalone && overlay::capture_warning() {
+            "캡처 제외 미지원 · 화면 녹화에 표시될 수 있음"
+        } else if standalone {
             "지도 미리보기"
         } else if e.world_map.is_some() && pin.is_none() && win.found {
             "현재 위치의 순환로 확인 중"
@@ -222,6 +224,7 @@ impl Interface {
             standalone && self.visible,
             selected,
             self.opts.sanctuary,
+            !self.opts.hide_extra,
             self.panel.height(),
         );
         Ok(())
@@ -313,6 +316,11 @@ impl Interface {
                     self.opts.sanctuary = false;
                     self.settings_warning = self.opts.save().is_err();
                 }
+                self.draw()?;
+            }
+            panel::EXTRA if self.open && self.visible && (0..=1).contains(&value) => {
+                self.opts.hide_extra = value == 0;
+                self.settings_warning = self.opts.save().is_err();
                 self.draw()?;
             }
             panel::MODE

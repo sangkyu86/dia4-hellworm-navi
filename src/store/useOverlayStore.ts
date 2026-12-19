@@ -11,6 +11,8 @@ interface OverlayStore {
   visible: boolean;
   isLocked: boolean;
   displayMode: DisplayMode;
+  showExtra: boolean;
+  setShowExtra(show: boolean): void;
   pinnedRouteId: string | null;
   manualRouteId: string | null;
   chooseMapRoute(id: string | null): void;
@@ -27,14 +29,15 @@ interface OverlayStore {
   applyAutoVisionEvent(event: AutoVisionEvent): void;
 }
 
-type DisplayOptions = Pick<OverlayStore, 'displayMode'>;
+type DisplayOptions = Pick<OverlayStore, 'displayMode' | 'showExtra'>;
 const displayKey = 'dia4_overlay_display';
 
 function loadDisplayOptions(): DisplayOptions {
-  const defaults: DisplayOptions = { displayMode: 'auto' };
+  const defaults: DisplayOptions = { displayMode: 'auto', showExtra: true };
   try {
     const saved = JSON.parse(localStorage.getItem(displayKey) ?? localStorage.getItem('dia4_hellworm_overlay_state_v2') ?? '{}');
     return {
+      showExtra: saved.showExtra !== false,
       displayMode: saved.displayMode === 'sanctuary_all' ? 'sanctuary_all' : 'auto',
     };
   } catch { return defaults; }
@@ -50,6 +53,7 @@ export const useOverlayStore = create<OverlayStore>((set) => ({
   visionStatus: 'Tab 지도 대기', statusMessage: null,
   toggleVisible: () => set((s) => ({ visible: !s.visible, liveMinimapMatch: null, liveWorldMatch: null })),
   toggleLocked: () => set((s) => ({ isLocked: !s.isLocked })),
+  setShowExtra: showExtra => set({ showExtra }),
   setDisplayMode: (displayMode) => set({ displayMode }),
   setStatusMessage: (statusMessage) => set({ statusMessage }),
   chooseMapRoute: (id) => set((s) => {
@@ -81,9 +85,9 @@ export const useOverlayStore = create<OverlayStore>((set) => ({
 }));
 
 useOverlayStore.subscribe((state, prev) => {
-  const { displayMode } = state;
-  if (displayMode === prev.displayMode) return;
+  const { displayMode, showExtra } = state;
+  if (displayMode === prev.displayMode && showExtra === prev.showExtra) return;
   try {
-    localStorage.setItem(displayKey, JSON.stringify({ displayMode }));
+    localStorage.setItem(displayKey, JSON.stringify({ displayMode, showExtra }));
   } catch { /* Display settings remain available for this session. */ }
 });

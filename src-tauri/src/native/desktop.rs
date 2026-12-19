@@ -17,7 +17,7 @@ const CLASS: &str = "Dia4DesktopMap";
 struct State {
     panel: HWND,
     atlas: Rc<Atlas>,
-    selection: Cell<(usize, bool)>,
+    selection: Cell<(usize, bool, bool)>,
     renderer: RefCell<Renderer>,
     header: Cell<i32>,
 }
@@ -50,7 +50,7 @@ fn map_size(aspect: f32, width: i32, height: i32) -> (i32, i32) {
 
 impl State {
     fn aspect(&self) -> f32 {
-        let (i, all) = self.selection.get();
+        let (i, all, _) = self.selection.get();
         if all {
             self.atlas.sanctuary_aspect_ratio
         } else {
@@ -116,7 +116,7 @@ impl Desktop {
                 state: Box::new(State {
                     panel,
                     atlas,
-                    selection: Cell::new((usize::MAX, false)),
+                    selection: Cell::new((usize::MAX, false, true)),
                     renderer: RefCell::new(Renderer::default()),
                     header: Cell::new(0),
                 }),
@@ -151,7 +151,7 @@ impl Desktop {
         client(self.hwnd)
     }
 
-    pub fn update(&self, shown: bool, route: usize, all: bool, header: i32) {
+    pub fn update(&self, shown: bool, route: usize, all: bool, show_extra: bool, header: i32) {
         unsafe {
             let visible = IsWindowVisible(self.hwnd) != 0;
             if !shown {
@@ -162,7 +162,8 @@ impl Desktop {
                 return;
             }
             let old_aspect = self.state.aspect();
-            let changed = self.state.selection.replace((route, all)) != (route, all);
+            let changed =
+                self.state.selection.replace((route, all, show_extra)) != (route, all, show_extra);
             let old_header = self.state.header.replace(header);
             if changed {
                 let name = if all {
@@ -257,7 +258,7 @@ mod tests {
             );
             // Exercise real resize messages with the settings expanded and collapsed.
             for (all, header) in [(false, 140), (true, 26)] {
-                desk.state.selection.set((0, all));
+                desk.state.selection.set((0, all, true));
                 desk.state.header.set(header);
                 let aspect = desk.state.aspect();
                 let (tw, th) = trim(desk.hwnd, header);
@@ -308,7 +309,7 @@ mod tests {
                 desk.state
                     .renderer
                     .borrow_mut()
-                    .paint_desktop(dc, &atlas, route, all, w, h)
+                    .paint_desktop(dc, &atlas, route, all, true, w, h)
                     .unwrap();
             }
             ReleaseDC(desk.hwnd, dc);
@@ -418,11 +419,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetStockObject(DC_BRUSH).cast(),
             );
             SetViewportOrgEx(dc, 0, top, null_mut());
-            let (route, all) = state.selection.get();
+            let (route, all, show_extra) = state.selection.get();
             if route < state.atlas.routes.len() {
                 if let Ok(mut renderer) = state.renderer.try_borrow_mut() {
                     if renderer
-                        .paint_desktop(dc, &state.atlas, route, all, area.w, area.h - top)
+                        .paint_desktop(
+                            dc,
+                            &state.atlas,
+                            route,
+                            all,
+                            show_extra,
+                            area.w,
+                            area.h - top,
+                        )
                         .is_err()
                     {
                         DrawTextW(

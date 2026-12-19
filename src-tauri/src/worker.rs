@@ -253,8 +253,13 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
     let mut last_client = None;
     let mut last_override = None;
     let mut was_active = false;
+    let mut checked_memory = long_ago;
     while !shared.stopping.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
+        if !crate::resources::light() && checked_memory.elapsed() >= Duration::from_secs(5) {
+            crate::resources::check_memory();
+            checked_memory = tick_start;
+        }
         let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
         let overlay_hwnd = shared.overlay_hwnd.load(Ordering::Relaxed);
         let route_changed = shared.route_changed.swap(false, Ordering::Relaxed);
@@ -306,6 +311,10 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         };
 
         last_client = Some(client);
+        #[cfg(windows)]
+        if was_active && !active {
+            crate::vision::release_capture();
+        }
         was_active = active;
         if !active {
             ev.status = if !cfg.enabled {
@@ -320,6 +329,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             continue;
         }
 
+        if !crate::resources::light() { automatch::terrain_index::warm_up(); }
         // Probe Tab and loading transitions without an entire client readback.
         let capture = (|| {
             let (w,h) = (win.width as u32,win.height as u32);
@@ -340,7 +350,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             capture_screen_roi(win.x,win.y,win.width,win.height)
         })();
         let frame = match capture {
-            Ok(f) => f,
+            Ok(f) => Arc::new(f),
             Err(e) => {
                 mini = None;
                 selection.leave_tab(false, Instant::now());
@@ -455,16 +465,18 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     tracker_roi = Some(roi);
                 }
                 let (x, y, side) = crate::vision::center_square(roi);
+                let cropped;
                 let patch = if fast_rect.is_some() {
-                    frame
+                    frame.as_ref()
                 } else {
-                    image::imageops::crop_imm(&frame, x, y, side, side).to_image()
+                    cropped = image::imageops::crop_imm(frame.as_ref(), x, y, side, side).to_image();
+                    &cropped
                 };
                 let tracker = mini.get_or_insert_with(|| {
                     Session::new(&corrections, selection.hud_routes(pin), selection.player)
                         .with_tab_terrain(selection.terrain.clone())
                 });
-                if let Some((m, _)) = tracker.locate(&patch, &corrections) {
+                if let Some((m, _)) = tracker.locate(patch, &corrections) {
                     let idx = pin.unwrap_or(m.route_idx);
                     let (cx, cy, sx, sy) = m.view_on_route(idx);
                     if pin.is_none() { selection.automatic = Some(idx); }
@@ -508,7 +520,14 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         } else {
             Duration::from_millis(500)
         };
-        let target = if cfg.visible { target } else { target.max(Duration::from_millis(125)) };
+        let target = if !cfg.visible {
+            target.max(Duration::from_millis(125))
+        } else if crate::resources::light() {
+            let floor = if ev.minimap.is_some() && mini.as_ref().is_some_and(Session::stationary) {
+                66
+            } else if state == "world_map" { 100 } else { 33 };
+            target.max(Duration::from_millis(floor))
+        } else { target };
         if elapsed < target {
             std::thread::park_timeout(target - elapsed);
         }

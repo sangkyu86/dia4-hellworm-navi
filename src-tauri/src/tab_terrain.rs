@@ -328,6 +328,7 @@ impl TabTerrain {
         };
         let mut peaks = if centre.is_none()
             && sizes.len() >= 8
+            && !crate::resources::light()
             && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
         {
             let (small, large) = sizes.split_at(sizes.len() / 2);

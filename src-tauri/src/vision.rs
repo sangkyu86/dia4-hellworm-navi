@@ -15,6 +15,8 @@ pub struct NormRect {
 mod screen_capture;
 #[cfg(windows)]
 pub use screen_capture::capture_screen_roi;
+#[cfg(windows)]
+pub(crate) use screen_capture::release_capture;
 
 #[cfg(not(windows))]
 pub fn capture_screen_roi(_x: i32, _y: i32, width: i32, height: i32) -> Result<RgbaImage, String> {

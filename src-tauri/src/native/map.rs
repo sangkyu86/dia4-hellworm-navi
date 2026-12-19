@@ -45,6 +45,7 @@ pub struct Scene {
     bounds: Bounds,
     art: Artwork,
     selected: usize,
+    show_extra: bool,
 }
 
 impl Scene {
@@ -109,6 +110,7 @@ impl Scene {
         }
         // Keep the full fixed-size dot at a map edge, clipped to the game client.
         let (extent, pad) = match art {
+            Artwork::World { .. } if opt.hide_extra => (frame, 10.),
             Artwork::World { all, .. } => (sanctuary_frame(atlas, selected, all, frame), 10.),
             Artwork::Mini { .. } => (frame, 0.),
         };
@@ -141,6 +143,7 @@ impl Scene {
             },
             art,
             selected,
+            show_extra: !opt.hide_extra,
         })
     }
 }
@@ -160,6 +163,9 @@ impl Renderer {
             unsafe {
                 ShowWindow(hwnd, SW_HIDE);
             }
+            if dia4_overlay_lib::resources::light() {
+                self.surface = None;
+            }
             self.last = None;
             return Ok(());
         };
@@ -178,6 +184,7 @@ impl Renderer {
         atlas: &Atlas,
         selected: usize,
         all: bool,
+        show_extra: bool,
         width: i32,
         height: i32,
     ) -> io::Result<()> {
@@ -189,6 +196,7 @@ impl Renderer {
         let scene = Scene {
             bounds,
             selected,
+            show_extra,
             art: Artwork::World {
                 frame: rect(0., 0., w as f32, h as f32),
                 all,
@@ -212,6 +220,7 @@ impl Renderer {
             .as_ref()
             .is_some_and(|c| c.w == b.w && c.h == b.h)
         {
+            self.surface = None;
             self.surface = Some(Canvas::new(b.w, b.h)?);
         }
         let c = self.surface.as_ref().unwrap();
@@ -241,7 +250,9 @@ impl Renderer {
                 }
                 world(c, atlas, s.selected, all, h);
                 c.screen_coordinates()?;
-                extra_points(c, atlas, s.selected, all, frame);
+                if s.show_extra {
+                    extra_points(c, atlas, s.selected, all, frame);
+                }
                 world_points(c, atlas, s.selected, all, frame);
             }
             Artwork::Mini { x, y, sx, sy } => {

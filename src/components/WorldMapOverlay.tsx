@@ -5,7 +5,7 @@ import { NormRect, RoutePreset } from '../types/route';
 export const WorldMapOverlay: React.FC<{
   liveWorldRect?: NormRect | null;
 }> = ({ liveWorldRect }) => {
-  const { dataset, routes, selectedRouteId, displayMode, diabloWindow } = useOverlayStore();
+  const { dataset, routes, selectedRouteId, displayMode, showExtra, diabloWindow } = useOverlayStore();
 
   const isSanctuaryAll = displayMode === 'sanctuary_all';
   const activeRoute: RoutePreset | undefined = useMemo(
@@ -123,7 +123,7 @@ export const WorldMapOverlay: React.FC<{
       )}
     </svg>
       <svg className="absolute inset-0 w-full h-full overflow-visible" aria-hidden="true">
-        {dataset.hellwormSites.map(({ x, y, routeIds }, i) => {
+        {showExtra && dataset.hellwormSites.map(({ x, y, routeIds }, i) => {
           if (isSanctuaryAll ? routeIds.length > 0 : routeIds.includes(activeRoute.id)) return null;
           const b = !isSanctuaryAll && activeRoute.boundsInSanctuary;
           const u = b ? (x - b.x) / b.width : x;
@@ -153,7 +153,7 @@ export const WorldMapOverlay: React.FC<{
         ))}
       </svg>
     </>
-  ), [activeRoute, dataset.hellwormSites, diabloWindow.found, isSanctuaryAll, routes, selectedRouteId, svgH, svgW]);
+  ), [activeRoute, showExtra, dataset.hellwormSites, diabloWindow.found, isSanctuaryAll, routes, selectedRouteId, svgH, svgW]);
 
   const bgImageUrl = diabloWindow.found ? null : isSanctuaryAll ? '/maps/sanctuary.avif' : `/maps/${activeRoute.id}.avif`;
   const previewWidth = Math.min(window.innerWidth * 0.83, window.innerHeight * 0.76 * svgW / svgH);

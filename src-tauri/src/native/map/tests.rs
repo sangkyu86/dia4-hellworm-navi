@@ -9,7 +9,8 @@ fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() 
     };
     let atlas = Atlas::load().unwrap();
     let route = &atlas.routes[0];
-    let opts = Options { sanctuary: false };
+    let opts: Options = serde_json::from_str(r#"{"sanctuary":false}"#).unwrap();
+    assert!(!opts.hide_extra);
     let mut event = AutoVisionEvent {
         pinned_route_id: Some(route.id.clone()),
         window: WindowRectInfo {
@@ -190,6 +191,44 @@ fn off_route_sites_project_to_the_same_pixels_in_both_views() {
         c.begin(1., 1., 0., 0.).unwrap();
         extra_points(&c, &atlas, 0, all, frame);
         assert_eq!(c.pixels()[40 * 80 + 40], 0xff5eead4);
+    }
+}
+
+#[test]
+fn extra_toggle_only_removes_teal_sites_and_survives_reload() {
+    let _drawing = DrawingSystem::start().unwrap();
+    let atlas = Atlas::load().unwrap();
+    let mut renderer = Renderer::default();
+    for all in [false, true] {
+        for preview in [false, true] {
+            for visible in [true, false, true] {
+                let opts = Options {
+                    sanctuary: all,
+                    hide_extra: !visible,
+                };
+                let loaded: Options =
+                    serde_json::from_slice(&serde_json::to_vec(&opts).unwrap()).unwrap();
+                let scene = Scene {
+                    bounds: Bounds {
+                        x: 0,
+                        y: 0,
+                        w: 1200,
+                        h: 800,
+                    },
+                    selected: 0,
+                    show_extra: !loaded.hide_extra,
+                    art: Artwork::World {
+                        frame: rect(0., 0., 1200., 800.),
+                        all: loaded.sanctuary,
+                        preview,
+                    },
+                };
+                renderer.render(&atlas, &scene).unwrap();
+                let px = renderer.surface.as_ref().unwrap().pixels();
+                assert_eq!(px.contains(&0xff5eead4), visible);
+                assert!(px.contains(&GOLD));
+            }
+        }
     }
 }
 

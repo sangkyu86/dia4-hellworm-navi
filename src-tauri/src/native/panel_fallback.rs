@@ -21,6 +21,7 @@ pub struct Menu {
     pub pickers: bool,
     pub choice: usize,
     pub overview: bool,
+    pub show_extra: bool,
     pub page: Page,
     pub dpi: u32,
     status_width: i32,
@@ -66,6 +67,7 @@ impl Menu {
             pickers: false,
             choice: 0,
             overview: false,
+            show_extra: true,
             page: Page::Settings,
             dpi: 96,
             status_width: 0,
@@ -142,6 +144,18 @@ impl Menu {
                         TEXT,
                     );
                 }
+                add(
+                    rect(14, self.size().1 - 61, 185, 26),
+                    if self.show_extra {
+                        "경로 외 지옥벌레 표시  켜짐"
+                    } else {
+                        "경로 외 지옥벌레 표시  꺼짐"
+                    },
+                    panel::EXTRA,
+                    (!self.show_extra) as _,
+                    FIELD,
+                    if self.show_extra { ACCENT } else { MUTED },
+                );
                 add(
                     rect(440, self.size().1 - 61, 108, 26),
                     "프로그램 종료",
@@ -313,7 +327,12 @@ impl Menu {
                         label(rect(14, 44, 44, 28), "순환로", MUTED, DT_LEFT);
                         label(rect(338, 44, 38, 28), "지도", MUTED, DT_LEFT);
                     }
-                    label(rect(0, h - 30, w, 25), "배틀태그 : chl39#3379   ·   문의: sangkyu86@gmail.com", MUTED, DT_CENTER);
+                    label(
+                        rect(0, h - 30, w, 25),
+                        "배틀태그 : chl39#3379   ·   문의: sangkyu86@gmail.com",
+                        MUTED,
+                        DT_CENTER,
+                    );
                 } else {
                     label(rect(7, 0, w - 46, h), &self.status, TEXT, DT_LEFT);
                     label(rect(w - 29, 0, 22, h), "F9", MUTED, DT_RIGHT);

@@ -89,6 +89,8 @@ impl Atlas {
 #[derive(Serialize, Deserialize)]
 pub struct Options {
     pub sanctuary: bool,
+    #[serde(default)]
+    pub hide_extra: bool,
 }
 
 impl Options {
@@ -96,7 +98,10 @@ impl Options {
         dia4_overlay_lib::data_dir()
             .and_then(|p| fs::read(p.join("display.json")).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or(Self { sanctuary: false })
+            .unwrap_or(Self {
+                sanctuary: false,
+                hide_extra: false,
+            })
     }
     pub fn save(&self) -> io::Result<()> {
         let dir = dia4_overlay_lib::data_dir().ok_or_else(|| io::Error::other("LOCALAPPDATA"))?;

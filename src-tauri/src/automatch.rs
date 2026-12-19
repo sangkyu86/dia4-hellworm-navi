@@ -658,6 +658,7 @@ fn world_jobs<T: Sync, R: Send>(items: &[T], cancel: &AtomicBool,
     work: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get().div_ceil(2).min(8)).min(items.len());
+    let threads = if crate::resources::light() { threads.min(2) } else { threads };
     if threads <= 1 {
         return items.iter().take_while(|_| !cancel.load(Ordering::Relaxed)).filter_map(work).collect();
     }
@@ -1201,11 +1202,26 @@ fn masked_patch(mm_img: &RgbaImage, pw: usize, inner: f32) -> Grid {
 
 struct TemplateHpCache {
     cache: HashMap<(usize, usize, TerrainSource), Arc<Grid>>,
+    recent: std::collections::VecDeque<(usize, usize, TerrainSource)>,
 }
 
 impl TemplateHpCache {
     fn get(&mut self, route_idx: usize, r: usize, source: TerrainSource) -> Arc<Grid> {
-        self.cache.entry((route_idx, r, source)).or_insert_with(|| {
+        let key = (route_idx, r, source);
+        if crate::resources::light() {
+            // Cache only the active working set. A lookup in another thread
+            // holds its own Arc and survives eviction.
+            if self.cache.len() > self.recent.len() {
+                self.cache.clear();
+                self.recent.clear();
+            }
+            self.recent.retain(|item| *item != key);
+            self.recent.push_back(key);
+            if self.recent.len() > 24 {
+                if let Some(old) = self.recent.pop_front() {self.cache.remove(&old);}
+            }
+        }
+        self.cache.entry(key).or_insert_with(|| {
             let t = &templates()[route_idx];
             Arc::new(high_pass(
                 &Grid {
@@ -1226,6 +1242,7 @@ fn with_template_hp<R>(route_idx: usize, r: usize, source: TerrainSource, f: imp
     let m = HP_CACHE.get_or_init(|| {
         std::sync::Mutex::new(TemplateHpCache {
             cache: HashMap::new(),
+            recent: Default::default(),
         })
     });
     let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());

@@ -8,18 +8,20 @@ export interface ToolbarState {
   choice: string;
   routes: { value: string; name: string }[];
   overview: boolean;
+  showExtra: boolean;
 }
 
 type ToolbarProps = ToolbarState & {
   onClose(): void;
   onRoute(value: string): void;
   onMode(overview: boolean): void;
+  onExtra(visible: boolean): void;
   onExit(): void;
   confirmRequest?: number;
 };
 
 export function ToolbarView({ routeName, status, isLocked, pickers, choice, routes,
-  overview, onClose, onRoute, onMode, onExit, confirmRequest = 0 }: ToolbarProps) {
+  overview, showExtra, onExtra, onClose, onRoute, onMode, onExit, confirmRequest = 0 }: ToolbarProps) {
   const exitDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (confirmRequest && !exitDialog.current?.open) exitDialog.current?.showModal();
@@ -48,6 +50,12 @@ export function ToolbarView({ routeName, status, isLocked, pickers, choice, rout
                 <option value="sanctuary_all">성역 전체</option>
               </select></label>
             </>}
+          </div>
+          <div className="mt-1 flex items-center">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input type="checkbox" className="accent-teal-400" checked={showExtra} onChange={e => onExtra(e.target.checked)} />
+              경로 외 지옥벌레 표시
+            </label>
             <button type="button" aria-haspopup="dialog" onClick={() => exitDialog.current?.showModal()} className="ml-auto rounded px-2 py-1 text-red-300 hover:bg-slate-800">
               프로그램 종료
             </button>

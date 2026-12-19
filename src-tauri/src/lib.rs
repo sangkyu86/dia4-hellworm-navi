@@ -1,6 +1,7 @@
 pub mod automatch;
 pub mod ocr;
 pub mod overlay;
+pub mod resources;
 pub mod vision;
 pub mod worker;
 

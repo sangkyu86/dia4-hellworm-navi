@@ -34,7 +34,21 @@ fn signature(g: &Grid, x: usize, y: usize) -> u128 {
 
 impl Index {
     fn build(widths: &[usize]) -> Self {
-        let mut signs = Vec::new();
+        // Allocate once: growing the large zoom index used to require both
+        // the old and new allocations during a resize.
+        let count = templates()
+            .iter()
+            .map(|t| {
+                widths
+                    .iter()
+                    .map(|&w| {
+                        let h = (w as f32 / t.aspect).round() as usize;
+                        2 * (w - WIDTH + 1) * (h - HEIGHT + 1)
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        let mut signs = Vec::with_capacity(count);
         let mut levels = Vec::new();
         for (route, t) in templates().iter().enumerate() {
             for source in [TerrainSource::Luminance, TerrainSource::TrailContrast] {
@@ -92,6 +106,9 @@ fn gpu_scores(index: &'static Index, query: u128, mask: u128, polarity: i8) -> O
             query: *const u8,
             out: *mut u32,
         ) -> bool;
+    }
+    if crate::resources::light() {
+        return None;
     }
     #[cfg(debug_assertions)]
     if std::env::var_os("DIA4_TEST_SCALAR").is_some() {
