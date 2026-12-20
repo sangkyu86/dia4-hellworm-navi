@@ -1,6 +1,7 @@
 mod canvas;
 mod data;
 mod desktop;
+mod diagnostics;
 mod instance;
 mod map;
 mod panel;
@@ -95,6 +96,36 @@ fn window(
     }
 }
 
+fn create_layer() -> io::Result<HWND> {
+    let hwnd = window(
+        MAP_CLASS,
+        MAP_TITLE,
+        WS_POPUP,
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        null_mut(),
+        0,
+    )?;
+    if let Err(e) = overlay::apply_overlay_flags(hwnd as isize, true, true) {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        return Err(io::Error::other(e));
+    }
+    Ok(hwnd)
+}
+
+unsafe fn raise(hwnd: HWND) {
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+    );
+}
+
 struct Interface {
     atlas: std::rc::Rc<Atlas>,
     opts: Options,
@@ -110,6 +141,7 @@ struct Interface {
     open: bool,
     visible: bool,
     settings_warning: bool,
+    health: diagnostics::Health,
 }
 impl Interface {
     fn config(&self) {
@@ -135,10 +167,17 @@ impl Interface {
         if !self.visible {
             return;
         }
+        if e.window.found
+            && (!self.event.window.found
+                || (e.window.is_foreground && !self.event.window.is_foreground))
+        {
+            self.health.raise = true;
+        }
         if self.event.window.found != e.window.found {
             self.open = !e.window.found;
         }
         self.event = e;
+        self.health.observe(&self.event);
         let choice = self.pin().or_else(|| {
             self.event
                 .world_map
@@ -160,14 +199,11 @@ impl Interface {
             self.preview_route
         };
         let standalone = !win.found;
-        self.panel.set_host(
-            if standalone {
-                self.desktop.hwnd
-            } else {
-                self.layer
-            },
-            standalone,
-        )?;
+        if let Err(err) = self.panel.set_host(self.desktop.hwnd, standalone) {
+            // Keep the tray and event loop alive for a retry.
+            self.health.fault = Some(err.to_string());
+            return Ok(());
+        }
         let scene = Scene::from_event(
             &self.atlas,
             e,
@@ -177,8 +213,23 @@ impl Interface {
             self.open,
             self.visible,
         );
-        self.renderer.update(self.layer, &self.atlas, scene)?;
-        let status = if self.open && !standalone && overlay::capture_warning() {
+        let expected = scene.is_some();
+        self.health.raise |= expected && !self.health.map_expected;
+        self.health.map_expected = expected;
+        if self.health.fault.is_none() || !expected {
+            if let Err(err) = self.renderer.update(self.layer, &self.atlas, scene) {
+                unsafe {
+                    ShowWindow(self.layer, SW_HIDE);
+                }
+                self.renderer = Renderer::default();
+                self.health.fault = Some(err.to_string());
+            }
+        }
+        let status = if self.health.fault.is_some() {
+            "표시 오류 · 트레이에서 오버레이 복구"
+        } else if let Some(warning) = self.health.key_warning() {
+            warning
+        } else if self.open && !standalone && overlay::capture_warning() {
             "캡처 제외 미지원 · 화면 녹화에 표시될 수 있음"
         } else if standalone {
             "지도 미리보기"
@@ -191,6 +242,9 @@ impl Interface {
             .filter(|_| !standalone)
             .map(|i| format!("{}  ·  ", self.atlas.routes[i].name))
             .unwrap_or_default();
+        if self.open && !standalone && win.is_foreground && pin.is_none() {
+            text.push_str("게임 연결 · ");
+        }
         text.push_str(if self.settings_warning {
             "설정을 이 세션에만 적용했습니다"
         } else {
@@ -215,11 +269,20 @@ impl Interface {
             area,
             self.visible && (standalone || self.open || win.is_foreground),
             self.open,
-            !win.found || e.screen_state == "world_map",
+            true,
             &text,
             choice,
             &self.opts,
         );
+        if !standalone && self.visible && (self.open || win.is_foreground) && self.health.raise {
+            unsafe {
+                if expected {
+                    raise(self.layer);
+                }
+                raise(self.panel.hwnd);
+            }
+            self.health.raise = false;
+        }
         self.desktop.update(
             standalone && self.visible,
             selected,
@@ -229,8 +292,97 @@ impl Interface {
         );
         Ok(())
     }
+    fn toggle_panel(&mut self) -> io::Result<()> {
+        let shown = self.visible && self.open && unsafe { IsWindowVisible(self.panel.hwnd) != 0 };
+        self.set_panel_open(!shown)
+    }
+
+    fn repair(&mut self) {
+        self.health.last_repair = Some(std::time::Instant::now());
+        self.health.repairs += 1;
+        self.health.raise = true;
+        self.panel.invalidate();
+        self.health.map_expected = false;
+        self.renderer = Renderer::default();
+        match create_layer() {
+            Ok(layer) => {
+                let old = mem::replace(&mut self.layer, layer);
+                unsafe {
+                    DestroyWindow(old);
+                }
+                self.health.fault = if self.event.window.found {
+                    overlay::apply_overlay_flags(self.panel.hwnd as isize, !self.open, true).err()
+                } else {
+                    None
+                };
+            }
+            Err(err) => self.health.fault = Some(err.to_string()),
+        }
+    }
+
+    fn check_windows(&mut self) -> io::Result<()> {
+        let hwnd = self.panel.hwnd;
+        let before = self.health.keys;
+        for (i, key) in [VK_F8, VK_F9].into_iter().enumerate() {
+            if !self.health.keys[i] {
+                self.health.keys[i] =
+                    unsafe { RegisterHotKey(hwnd, 8 + i as i32, MOD_NOREPEAT, key as u32) != 0 };
+            }
+        }
+        let w = &self.event.window;
+        let active = w.found && self.visible && (w.is_foreground || self.open);
+        let lost = |window| unsafe {
+            IsWindowVisible(window) == 0
+                || GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
+        };
+        let broken = active && (lost(hwnd) || (self.health.map_expected && lost(self.layer)));
+        // A fullscreen game can raise itself after our first frame without
+        // removing WS_EX_TOPMOST. Check stacking only during the slow timer.
+        if active && !broken && w.is_foreground {
+            unsafe {
+                let fg = GetForegroundWindow();
+                if !fg.is_null()
+                    && fg != hwnd
+                    && GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
+                {
+                    let mut above = if self.health.map_expected {
+                        self.layer
+                    } else {
+                        hwnd
+                    };
+                    for _ in 0..64 {
+                        above = GetWindow(above, GW_HWNDPREV);
+                        if above.is_null() {
+                            break;
+                        }
+                        if above == fg {
+                            if self.health.map_expected {
+                                raise(self.layer);
+                            }
+                            raise(hwnd);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (broken || self.health.fault.is_some())
+            && self
+                .health
+                .last_repair
+                .is_none_or(|t| t.elapsed().as_secs() >= 5)
+        {
+            self.repair();
+            self.draw()?;
+        } else if before != self.health.keys {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
     fn toggle_visible(&mut self) -> io::Result<()> {
         self.visible = !self.visible;
+        self.health.raise = self.visible;
         self.event.world_map = None;
         self.event.minimap = None;
         self.config();
@@ -249,6 +401,23 @@ impl Interface {
                 );
             }
         }
+        if open && !self.visible {
+            // Hidden sessions suppress worker publications. Reattach before opening
+            // so the first F9 after launching the game goes to the correct host.
+            self.event.window = overlay::find_diablo_window(Some(self.panel.hwnd as isize));
+            self.event.world_map = None;
+            self.event.minimap = None;
+            if let Err(e) = self
+                .panel
+                .set_host(self.desktop.hwnd, !self.event.window.found)
+            {
+                self.health.fault = Some(e.to_string());
+                self.visible = true;
+                self.open = true;
+                self.config();
+                return Ok(());
+            }
+        }
         if open && !self.event.window.found {
             unsafe {
                 if IsIconic(self.desktop.hwnd) != 0 {
@@ -257,16 +426,23 @@ impl Interface {
             }
         }
         self.open = open;
+        self.health.raise |= open;
         if self.open && !self.visible {
             self.visible = true;
             self.config();
         }
         if self.event.window.found {
-            overlay::apply_overlay_flags(self.panel.hwnd as isize, !self.open, true)
-                .map_err(io::Error::other)?;
+            if let Err(e) = overlay::apply_overlay_flags(self.panel.hwnd as isize, !self.open, true)
+            {
+                unsafe {
+                    ShowWindow(self.panel.hwnd, SW_HIDE);
+                }
+                self.health.fault = Some(e);
+                return Ok(());
+            }
         }
         self.draw()?;
-        if self.open {
+        if self.open && !cfg!(test) {
             unsafe {
                 SetForegroundWindow(GetAncestor(self.panel.hwnd, GA_ROOT));
                 self.panel.focus();
@@ -281,6 +457,29 @@ impl Interface {
             id
         };
         match id {
+            panel::DIAG => {
+                let copied = diagnostics::copy(self.panel.hwnd, &self.diagnostics());
+                let message = if copied {
+                    "진단 정보를 복사했습니다. 이메일에 붙여넣어 주세요."
+                } else {
+                    "클립보드를 열 수 없습니다. 잠시 후 다시 시도해 주세요."
+                };
+                unsafe {
+                    MessageBoxW(
+                        null_mut(),
+                        wide(message).as_ptr(),
+                        wide("지옥벌레 경로").as_ptr(),
+                        MB_OK | MB_TOPMOST,
+                    );
+                }
+            }
+            panel::RESTORE => {
+                self.repair();
+                self.panel.use_builtin();
+                self.shared.route_changed.store(true, Ordering::Relaxed);
+                self.config();
+                self.set_panel_open(true)?;
+            }
             panel::READY => {
                 self.panel.ready();
                 self.draw()?;
@@ -297,7 +496,6 @@ impl Interface {
             panel::ROUTE
                 if self.open
                     && self.visible
-                    && (!self.event.window.found || self.event.screen_state == "world_map")
                     && (0..=self.atlas.routes.len() as isize).contains(&value) =>
             {
                 let choice = (value as usize).checked_sub(1);
@@ -323,12 +521,7 @@ impl Interface {
                 self.settings_warning = self.opts.save().is_err();
                 self.draw()?;
             }
-            panel::MODE
-                if self.open
-                    && self.visible
-                    && (0..=1).contains(&value)
-                    && (!self.event.window.found || self.event.screen_state == "world_map") =>
-            {
+            panel::MODE if self.open && self.visible && (0..=1).contains(&value) => {
                 self.opts.sanctuary = value == 1;
                 self.settings_warning = self.opts.save().is_err();
                 self.draw()?;
@@ -348,16 +541,8 @@ pub fn run() -> io::Result<()> {
     unsafe {
         register(MAP_CLASS, Some(DefWindowProcW), null_mut())?;
         register("Dia4NativePanel", Some(panel::proc), null_mut())?;
-        let layer = window(
-            MAP_CLASS,
-            MAP_TITLE,
-            WS_POPUP,
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            null_mut(),
-            0,
-        )?;
-        overlay::apply_overlay_flags(layer as isize, true, true).map_err(io::Error::other)?;
-        let panel = Panel::new(layer, &atlas)?;
+        let layer = create_layer()?;
+        let panel = Panel::new(&atlas)?;
         let hwnd = panel.hwnd;
         let desktop = desktop::Desktop::new(hwnd, atlas.clone())?;
         let f8 = RegisterHotKey(hwnd, 8, MOD_NOREPEAT, VK_F8 as u32) != 0;
@@ -393,7 +578,9 @@ pub fn run() -> io::Result<()> {
             preview_route: 0,
             visible: true,
             settings_warning: false,
+            health: diagnostics::Health::new(f8, f9),
         };
+        SetTimer(hwnd, panel::HEALTH_TIMER, 2000, None);
         ui.config();
         ui.draw()?;
         // Keep one pending snapshot. A modal dialog or a busy frame must not
@@ -427,6 +614,9 @@ pub fn run() -> io::Result<()> {
                     _ => {}
                 }
                 match msg.message {
+                    WM_TIMER if msg.hwnd == hwnd && msg.wParam == panel::HEALTH_TIMER => {
+                        ui.check_windows()?;
+                    }
                     EVENT_FRAME if msg.hwnd == hwnd => {}
                     EVENT_ACTION if msg.hwnd == hwnd => {
                         if !ui.action(msg.wParam as u16, msg.lParam)? {
@@ -435,15 +625,15 @@ pub fn run() -> io::Result<()> {
                     }
                     EVENT_LAYOUT if msg.hwnd == hwnd => ui.draw()?,
                     WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == 9 => {
-                        ui.set_panel_open(!ui.open)?;
+                        ui.toggle_panel()?;
                     }
                     WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == 8 => {
                         ui.toggle_visible()?;
                     }
-                    WM_KEYDOWN if !f9 && msg.wParam == VK_F9 as usize => {
-                        ui.set_panel_open(!ui.open)?;
+                    WM_KEYDOWN if !ui.health.keys[1] && msg.wParam == VK_F9 as usize => {
+                        ui.toggle_panel()?;
                     }
-                    WM_KEYDOWN if !f8 && msg.wParam == VK_F8 as usize => {
+                    WM_KEYDOWN if !ui.health.keys[0] && msg.wParam == VK_F8 as usize => {
                         ui.toggle_visible()?;
                     }
 
@@ -458,12 +648,14 @@ pub fn run() -> io::Result<()> {
         shared.stopping.store(true, Ordering::Relaxed);
         thread.thread().unpark();
         let _ = thread.join();
-        if f8 {
+        KillTimer(hwnd, panel::HEALTH_TIMER);
+        if ui.health.keys[0] {
             UnregisterHotKey(hwnd, 8);
         }
-        if f9 {
+        if ui.health.keys[1] {
             UnregisterHotKey(hwnd, 9);
         }
+        let layer = ui.layer;
         drop(ui);
         DestroyWindow(layer);
         result

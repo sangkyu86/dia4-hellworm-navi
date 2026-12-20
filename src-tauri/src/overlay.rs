@@ -79,7 +79,7 @@ mod win_impl {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetAncestor, GetClientRect, GetForegroundWindow,
+        EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
         GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, IsIconic, IsWindowVisible,
         SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, GA_ROOTOWNER, GWL_EXSTYLE,
         HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -202,6 +202,20 @@ mod win_impl {
                 }
             }
 
+            // A launcher/splash or another game window can be first in the
+            // class lookup. Prefer the actual foreground client of this class.
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && target_hwnd != Some(fg) {
+                let mut name = [0u16; 96];
+                let n = GetClassNameW(fg, &mut name);
+                if n > 0
+                    && name[..n as usize] == cls[..cls.len() - 1]
+                    && IsWindowVisible(fg).as_bool()
+                {
+                    target_hwnd = Some(fg);
+                }
+            }
+
             if target_hwnd.is_none() {
                 let mut ctx = SearchCtx {
                     matched_hwnd: None,
@@ -234,7 +248,6 @@ mod win_impl {
                     let _ = ClientToScreen(hwnd, &mut top_left);
                     let w = (client_rect.right - client_rect.left).max(1);
                     let h = (client_rect.bottom - client_rect.top).max(1);
-                    let fg = GetForegroundWindow();
                     let overlay_fg = overlay_raw_hwnd
                         .map(|oh| {
                             !fg.0.is_null()

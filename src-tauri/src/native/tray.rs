@@ -113,6 +113,8 @@ pub(super) unsafe fn context_menu(hwnd: HWND, anchor: LPARAM, visible: bool) -> 
     let items = [
         (panel::HIDE, visibility),
         (panel::OPEN, w!("설정\tF9")),
+        (panel::RESTORE, w!("오버레이 복구")),
+        (panel::DIAG, w!("진단 정보 복사")),
         (panel::ASK_EXIT, w!("프로그램 종료")),
     ];
     let mut command = 0;

@@ -53,6 +53,8 @@ pub struct WorkerShared {
     pub config: Mutex<AutoConfig>,
     pub route_changed: AtomicBool,
     pub overlay_hwnd: AtomicIsize,
+    /// Last game capture result, retained while the tray has focus.
+    pub capture_status: std::sync::atomic::AtomicU8,
     pub thread: std::sync::OnceLock<std::thread::Thread>,
     pub republish: AtomicBool,
 }
@@ -64,6 +66,7 @@ impl Default for WorkerShared {
             config: Mutex::new(AutoConfig::default()),
             route_changed: AtomicBool::new(false),
             overlay_hwnd: AtomicIsize::new(0),
+            capture_status: Default::default(),
             thread: Default::default(),
             republish: AtomicBool::new(false),
         }
@@ -230,6 +233,14 @@ pub fn spawn(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(Au
         .spawn(move || run(shared, cache, send))
 }
 
+// Check full client frames only, avoiding black minimap corners and borders.
+fn black_client(frame: &image::RgbaImage) -> bool {
+    let (w, h) = frame.dimensions();
+    w >= 64 && h >= 64 && (1..16).all(|i| (1..12).all(|j| {
+        frame.get_pixel(w * i / 16, h * j / 12).0[..3].iter().all(|v| *v <= 5)
+    }))
+}
+
 fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisionEvent)) {
     let _ = shared.thread.set(std::thread::current());
     let long_ago = Instant::now() - Duration::from_secs(60);
@@ -253,6 +264,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
     let mut last_client = None;
     let mut last_override = None;
     let mut was_active = false;
+    let mut black_count = 0u8;
     let mut checked_memory = long_ago;
     while !shared.stopping.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
@@ -282,6 +294,8 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             last_override = cfg.minimap_rect;
         }
         if layout_changed || active != was_active || route_changed {
+            black_count = 0;
+            if !win.found { shared.capture_status.store(0, Ordering::Relaxed); }
             selection.player = None;
             selection.candidates.clear();
             selection.verified_tab = None;
@@ -349,9 +363,26 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             last_full_capture = tick_start;
             capture_screen_roi(win.x,win.y,win.width,win.height)
         })();
+        let capture = capture.and_then(|frame| {
+            if fast_rect.is_none() && black_client(&frame) {
+                black_count = black_count.saturating_add(1);
+                if black_count >= 3 {
+                    #[cfg(windows)]
+                    crate::vision::release_capture();
+                    return Err("검은 화면 감지 · 창 모드와 게임 화면 확인".into());
+                }
+            } else {
+                black_count = 0;
+            }
+            Ok(frame)
+        });
         let frame = match capture {
-            Ok(f) => Arc::new(f),
+            Ok(f) => {
+                shared.capture_status.store(1, Ordering::Relaxed);
+                Arc::new(f)
+            }
             Err(e) => {
+                shared.capture_status.store(if black_count >= 3 { 3 } else { 2 }, Ordering::Relaxed);
                 mini = None;
                 selection.leave_tab(false, Instant::now());
                 map_open = false;
@@ -536,6 +567,14 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
 
 #[cfg(test)]
 mod dungeon_tests {
+    #[test]
+    fn black_capture_requires_dark_interior() {
+        let mut image = image::RgbaImage::new(1920, 1080);
+        assert!(super::black_client(&image));
+        image.put_pixel(960, 540, image::Rgba([0, 44, 0, 255]));
+        assert!(!super::black_client(&image));
+        assert!(!super::black_client(&image::RgbaImage::new(1, 1)));
+    }
     use super::*;
 
     #[test]

@@ -237,7 +237,7 @@ mod tests {
                 0,
             )
             .unwrap();
-            let mut panel = panel::Panel::new(layer, &atlas).unwrap();
+            let mut panel = panel::Panel::new(&atlas).unwrap();
             let desk = Desktop::new(panel.hwnd, atlas.clone()).unwrap();
             panel.set_host(desk.hwnd, true).unwrap();
             assert_eq!(GetParent(panel.hwnd), desk.hwnd);
@@ -314,13 +314,98 @@ mod tests {
             }
             ReleaseDC(desk.hwnd, dc);
             panel.set_host(layer, false).unwrap();
-            assert_eq!(GetWindow(panel.hwnd, GW_OWNER), layer);
+            assert!(GetWindow(panel.hwnd, GW_OWNER).is_null());
             assert_ne!(
                 GetWindowLongPtrW(panel.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST,
                 0
             );
-            drop(panel);
-            DestroyWindow(layer);
+            // Exercise the same preview -> game -> F9 path without requiring a
+            // running game or keyboard input. Keep the test popup off-screen.
+            use crate::native::{diagnostics::Health, Interface, Options, WorkerShared, MAP_CLASS};
+            use dia4_overlay_lib::{overlay::primary_screen_rect, worker::AutoVisionEvent};
+            register(MAP_CLASS, Some(DefWindowProcW), null_mut()).unwrap();
+            panel.use_builtin();
+            panel.set_host(desk.hwnd, true).unwrap();
+            let preview = AutoVisionEvent {
+                window: primary_screen_rect(),
+                screen_state: "other".into(),
+                pinned_route_id: None,
+                world_map: None,
+                minimap: None,
+                best_world_score: 0.,
+                best_minimap_score: 0.,
+                ocr_text: Some("private OCR".into()),
+                ocr_route_hint: None,
+                searching: false,
+                status: "대기".into(),
+            };
+            let mut game = preview.clone();
+            game.window.found = true;
+            game.window.is_foreground = true;
+            game.window.x = -24000;
+            game.window.window_title = "private title".into();
+            let mut ui = Interface {
+                atlas,
+                opts: Options {
+                    sanctuary: false,
+                    hide_extra: false,
+                },
+                renderer: Renderer::default(),
+                layer,
+                panel,
+                desktop: desk,
+                shared: std::sync::Arc::new(WorkerShared::default()),
+                event: preview,
+                selected: 0,
+                manual: None,
+                preview_route: 0,
+                open: true,
+                visible: true,
+                settings_warning: false,
+                health: Health::new(true, true),
+            };
+            ui.frame(game.clone());
+            ui.draw().unwrap();
+            let hwnd = ui.panel.hwnd;
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(IsWindowVisible(ui.layer), 0);
+            assert!(GetWindow(hwnd, GW_OWNER).is_null());
+            assert_ne!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT,
+                0
+            );
+            ui.toggle_panel().unwrap();
+            assert!(ui.open && ui.panel.height() >= 140);
+            assert_eq!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT,
+                0
+            );
+            ui.action(panel::ROUTE, 3).unwrap();
+            assert_eq!(ui.manual, Some(2));
+            assert_eq!(
+                ui.shared.config.lock().unwrap().manual_route_id.as_deref(),
+                Some(ui.atlas.routes[2].id.as_str())
+            );
+            assert!(!ui.diagnostics().contains("private"));
+            ui.toggle_panel().unwrap();
+            ShowWindow(hwnd, SW_HIDE);
+            ui.check_windows().unwrap();
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(ui.health.repairs, 1);
+            assert_ne!(ui.layer, layer);
+            ui.toggle_visible().unwrap();
+            ui.health.last_repair = None;
+            ui.check_windows().unwrap();
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_eq!(ui.health.repairs, 1);
+            ui.toggle_visible().unwrap();
+            game.window.is_foreground = false;
+            ui.frame(game);
+            ui.draw().unwrap();
+            ui.check_windows().unwrap();
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_eq!(ui.health.repairs, 1);
+            DestroyWindow(ui.layer);
         }
     }
 }

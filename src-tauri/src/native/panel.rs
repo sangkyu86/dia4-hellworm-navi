@@ -30,6 +30,9 @@ pub const READY: u16 = 107;
 pub const HIDE: u16 = 108;
 pub const OPEN: u16 = 109;
 pub const TRAY_MENU: u16 = 110;
+pub const DIAG: u16 = 111;
+pub const RESTORE: u16 = 112;
+pub const HEALTH_TIMER: usize = 2;
 
 thread_local! {
     static DEFERRED: RefCell<VecDeque<MSG>> = const { RefCell::new(VecDeque::new()) };
@@ -190,7 +193,7 @@ pub struct Panel {
     dirty: bool,
 }
 impl Panel {
-    pub fn new(owner: HWND, atlas: &Atlas) -> io::Result<Self> {
+    pub fn new(atlas: &Atlas) -> io::Result<Self> {
         let menu = Box::new(RefCell::new(Menu::new(
             std::iter::once("현재 지역 자동 선택".into())
                 .chain(atlas.routes.iter().map(|r| r.name.clone()))
@@ -202,7 +205,7 @@ impl Panel {
                 "Diablo IV Hellworm Overlay",
                 WS_POPUP | WS_CLIPCHILDREN,
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW,
-                owner,
+                std::ptr::null_mut(),
                 0,
             )?;
             // The compact status strip uses per-pixel alpha. Only the open
@@ -225,6 +228,15 @@ impl Panel {
         }
     }
     pub fn set_host(&mut self, owner: HWND, desktop: bool) -> io::Result<()> {
+        if self.switch_host(owner, desktop).is_err() {
+            // A WebView child can prevent a window style or parent change.
+            self.use_builtin();
+            self.switch_host(owner, desktop)?;
+        }
+        Ok(())
+    }
+
+    fn switch_host(&mut self, owner: HWND, desktop: bool) -> io::Result<()> {
         if self.desktop == desktop {
             return Ok(());
         }
@@ -271,7 +283,13 @@ impl Panel {
                     ((style & !WS_CHILD) | WS_POPUP) as isize,
                 );
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_APPWINDOW) as isize);
-                SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, owner as isize);
+                // The route layer is hidden or replaced independently of settings.
+                SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, 0);
+                if GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32 & WS_CHILD != 0
+                    || !GetWindow(self.hwnd, GW_OWNER).is_null()
+                {
+                    return Err(io::Error::other("설정 창 분리 실패"));
+                }
                 super::overlay::apply_overlay_flags(self.hwnd as isize, true, true)
                     .map_err(io::Error::other)?;
             }
@@ -290,6 +308,20 @@ impl Panel {
         self.shown = false;
         self.dirty = true;
         Ok(())
+    }
+
+    pub fn use_builtin(&mut self) {
+        self.web.take();
+        self.web_visible = false;
+        self.ready = false;
+        self.tried = true;
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) {
+        self.bounds = None;
+        self.shown = false;
+        self.dirty = true;
     }
 
     pub fn height(&self) -> i32 {
@@ -350,7 +382,7 @@ impl Panel {
                 m.dpi = dpi;
                 m.measure_status();
             }
-            if open && !m.open && !self.desktop {
+            if open && (!m.open || !self.shown) && !self.desktop {
                 unsafe {
                     SetLayeredWindowAttributes(self.hwnd, 0, 248, LWA_ALPHA);
                 }
