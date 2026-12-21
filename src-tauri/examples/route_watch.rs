@@ -56,12 +56,14 @@ fn main() {
         };
         let win = overlay::find_diablo_window(None);
         let status = format!(
-            "jitter={} lost={} last_ms={} raw={}x{} active={} layer={} {}",
+            "jitter={} lost={} last_ms={} raw={}x{} origin={},{} active={} layer={} {}",
             shared.bar_jitter.load(Ordering::Relaxed),
             shared.hud_losses.load(Ordering::Relaxed),
             shared.last_hud_gap_ms.load(Ordering::Relaxed),
             win.width,
             win.height,
+            win.x,
+            win.y,
             win.is_foreground,
             shown,
             state

@@ -18,6 +18,12 @@ const HUD_RECHECK: Duration = Duration::from_millis(150);
 
 fn default_visible() -> bool { true }
 
+// Tracking coordinates are relative to the game client. A desktop translation
+// changes the capture and display origins, not the minimap or its terrain.
+fn tracking_layout(win: &WindowRectInfo, attached: bool) -> (i32, i32, bool) {
+    (win.width, win.height, attached)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoConfig {
@@ -319,7 +325,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         };
 
         let active = cfg.enabled && (!cfg.attach_to_diablo || (win.found && win.is_foreground));
-        let client = (win.x, win.y, win.width, win.height, cfg.attach_to_diablo);
+        let client = tracking_layout(&win, cfg.attach_to_diablo);
         let layout_changed = last_client != Some(client);
         let pin = cfg.manual_route_id.as_deref().and_then(automatch::route_index);
         if pin != last_pin || layout_changed || active != was_active || route_changed || cfg.minimap_rect != last_override {
@@ -571,7 +577,9 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             mini = None;
             selection = TabSelection::default();
         } else if let Some(rect) = tracked_rect {
-            if pin.is_none() && mini.as_ref().is_some_and(Session::needs_reacquisition) {
+            if pin.is_none() && mini.as_ref().is_some_and(|s| {
+                s.needs_reacquisition(selection.automatic.is_none() && selection.player.is_none())
+            }) {
                 // A portal or an old Tab seed must not keep searching one region forever.
                 let terrain = selection.terrain.take();
                 mini = Some(Session::new(&corrections, vec![], None).with_tab_terrain(terrain));
@@ -629,6 +637,10 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             let now = find_diablo_window(Some(overlay_hwnd));
             if !now.found || !now.is_foreground ||
                 (now.x, now.y, now.width, now.height) != (win.x, win.y, win.width, win.height) {
+                // Do not spin on repeated rejected captures during a drag.
+                if let Some(wait) = MINIMAP_TICK.checked_sub(tick_start.elapsed()) {
+                    std::thread::park_timeout(wait);
+                }
                 continue;
             }
         }
@@ -699,6 +711,13 @@ mod dungeon_tests {
             best_world_score:0.,best_minimap_score:0.82,ocr_text:None,ocr_route_hint:None,searching:false,status:"확인됨".into(),
         };
         let initial = event.clone();
+        let mut moved = initial.clone();
+        moved.window.x = -1200;
+        moved.window.y = 58;
+        assert_eq!(tracking_layout(&initial.window, true), tracking_layout(&moved.window, true));
+        assert!(!initial.same_display(&moved));
+        moved.window.height += 1;
+        assert_ne!(tracking_layout(&initial.window, true), tracking_layout(&moved.window, true));
         event.minimap.as_mut().unwrap().confidence = 0.83;
         assert!(initial.same_display(&event));
         event.minimap.as_mut().unwrap().player_x += 0.001;

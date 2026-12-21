@@ -387,14 +387,16 @@ fn marker_motion(
     frame: &RgbaImage,
     previous: &[u8; 100],
     center: &[u8; 100],
+    radius: i32,
 ) -> Option<(i32, i32)> {
     if frame.width().min(frame.height()) < 28 {
         return None;
     }
     let mut best = (0, 0, 0);
     let mut second = 0;
-    for dy in -3..=3 {
-        for dx in -3..=3 {
+    let radius = radius.min((frame.width().min(frame.height()) / 7) as i32);
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
             let score = if (dx, dy) == (0, 0) {
                 visible_terrain(previous, center)
             } else {
@@ -427,6 +429,13 @@ fn same_terrain(a: &[u8; 100], b: &[u8; 100]) -> bool {
     true
 }
 
+#[derive(PartialEq)]
+enum ScanRetry {
+    Available,
+    Due,
+    Used,
+}
+
 pub struct Session {
     generation: Arc<AtomicU64>,
     id: u64,
@@ -440,6 +449,7 @@ pub struct Session {
     signature: Option<[u8; 100]>,
     last_change: Instant,
     scan_signature: Option<[u8; 100]>,
+    scan_retry: ScanRetry,
     last_fix: Instant,
     // A search hint only. Never display it without a fresh absolute match.
     recovery: Option<(MiniLock, Instant, [u8; 100])>,
@@ -475,6 +485,7 @@ impl Session {
             signature: None,
             last_change: Instant::now(),
             scan_signature: None,
+            scan_retry: ScanRetry::Available,
             last_fix: Instant::now(),
             recovery: None,
         }
@@ -529,15 +540,16 @@ impl Session {
         self.routes.is_empty()
     }
 
-    pub fn needs_reacquisition(&self) -> bool {
-        // After a proven loss, give local recovery several attempts, but
+    pub fn needs_reacquisition(&self, unconfirmed_tab: bool) -> bool {
+        // After a loss or a Tab view without a player fix, try locally but
         // do not spend the entire cold-start budget in one region. A reply
         // already in flight gets a chance before switching generations.
         let elapsed = self.last_fix.elapsed();
         !self.discovering()
             && self.pose.is_none()
             && (elapsed >= Duration::from_millis(1800)
-                || (self.recovery.is_some()
+                || ((self.recovery.is_some()
+                    || (unconfirmed_tab && self.seed.is_none() && self.submitted.is_some()))
                     && !crate::resources::light()
                     && (self.pending.is_none() || elapsed >= Duration::from_millis(800))
                     && elapsed >= Duration::from_millis(600)))
@@ -585,6 +597,11 @@ impl Session {
                         return Some((lock, MiniSource::Absolute));
                     }
                 }
+                // A plausible result expired or failed fresh validation. Give
+                // this view one more attempt at the normal scan interval.
+                if self.scan_retry == ScanRetry::Available {
+                    self.scan_retry = ScanRetry::Due;
+                }
             }
         }
         if self.last_fix.elapsed() >= Duration::from_secs(12) {
@@ -598,14 +615,14 @@ impl Session {
             return None;
         }
         let sig = terrain_signature(frame, 0, 0);
-        if self
+        let repeated = self
             .scan_signature
             .as_ref()
             .is_some_and(|old| same_terrain(old, &sig))
             && self
                 .submitted
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
-        {
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(6));
+        if repeated && self.scan_retry != ScanRetry::Due {
             return None;
         }
         let (reply, receiver) = mpsc::channel();
@@ -623,6 +640,11 @@ impl Session {
         if service.send.try_send(job).is_ok() {
             self.pending = Some(receiver);
             self.scan_signature = Some(sig);
+            self.scan_retry = if repeated {
+                ScanRetry::Used
+            } else {
+                ScanRetry::Available
+            };
             self.submitted = Some(now);
         }
         None
@@ -649,7 +671,28 @@ impl Session {
             .as_ref()
             .is_some_and(|s| same_terrain(s, &signature));
         let shift_px = self.signature.as_ref().filter(|_| !same).and_then(|s| {
-            fine_motion(frame, s, &signature).or_else(|| marker_motion(frame, s, &signature))
+            fine_motion(frame, s, &signature).or_else(|| {
+                // A few held frames can put the same terrain outside the usual
+                // 3px range. Expand only near expiry, never past the motion budget.
+                let wide = self
+                    .reference
+                    .as_ref()
+                    .is_some_and(|(_, t)| (90..180).contains(&t.elapsed().as_millis()))
+                    && self
+                        .pose
+                        .as_ref()
+                        .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(900));
+                let radius = if wide { 10 } else { 3 };
+                let shift = marker_motion(frame, s, &signature, radius);
+                #[cfg(debug_assertions)]
+                if wide
+                    && shift.is_some_and(|(x, y)| x.abs().max(y.abs()) > 3)
+                    && std::env::var_os("DIA4_TRACE_HUD").is_some()
+                {
+                    println!("HUD wide shift {:?}", shift);
+                }
+                shift
+            })
         });
         let unchanged = same || shift_px == Some((0, 0));
         if unchanged {
@@ -1172,25 +1215,53 @@ mod tests {
         }
         s.pose = None;
         s.last_fix = Instant::now() - Duration::from_secs(3);
-        assert!(s.needs_reacquisition());
+        assert!(s.needs_reacquisition(false));
     }
 
     #[test]
-    fn only_a_confirmed_loss_can_escalate_early_and_pending_work_is_preserved() {
+    fn failed_confirmation_retries_once_without_publishing_or_spinning() {
+        let (pose, _, _) = sample();
+        let blank = RgbaImage::new(120, 120);
+        let service = Corrections::new(None);
+        let mut s = Session::new(&service, vec![], None);
+        // Real discovery has decoded the atlas before sending a candidate.
+        // Exclude first-use decoding from the retry interval under test.
+        assert!(discovery::confirm(&blank, &pose).is_none());
+        s.scan_signature = Some(terrain_signature(&blank, 0, 0));
+        for retry in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Some((pose.clone(), Instant::now(), false)))
+                .unwrap();
+            s.pending = Some(rx);
+            s.submitted = Some(Instant::now());
+            assert!(s.locate(&blank, &service).is_none());
+            assert!(s.pending.is_none());
+            s.submitted = Some(Instant::now() - Duration::from_secs(2));
+            assert!(s.locate(&blank, &service).is_none());
+            assert_eq!(s.pending.is_some(), retry);
+            assert!(s.discovering());
+        }
+    }
+
+    #[test]
+    fn early_search_requires_loss_or_unconfirmed_tab_and_waits_for_pending_work() {
         let (pose, frame, _) = sample();
         let service = Corrections::new(None);
         let mut s = Session::new(&service, vec![pose.route_idx], None);
         s.last_fix = Instant::now() - Duration::from_millis(720);
-        assert!(!s.needs_reacquisition());
+        assert!(!s.needs_reacquisition(false));
+        s.submitted = Some(s.last_fix);
+        assert_eq!(s.needs_reacquisition(true), !crate::resources::light());
+        assert!(!s.needs_reacquisition(false));
         s.recovery = Some((pose, s.last_fix, terrain_signature(&frame, 0, 0)));
-        assert_eq!(s.needs_reacquisition(), !crate::resources::light());
+        assert_eq!(s.needs_reacquisition(false), !crate::resources::light());
         let (_tx, rx) = mpsc::channel();
         s.pending = Some(rx);
-        assert!(!s.needs_reacquisition());
+        assert!(!s.needs_reacquisition(false));
         s.last_fix = Instant::now() - Duration::from_millis(810);
-        assert_eq!(s.needs_reacquisition(), !crate::resources::light());
+        assert_eq!(s.needs_reacquisition(false), !crate::resources::light());
         s.last_fix = Instant::now() - Duration::from_secs(2);
-        assert!(s.needs_reacquisition());
+        assert!(s.needs_reacquisition(false));
     }
 
     #[test]
@@ -1368,6 +1439,31 @@ mod tests {
     }
 
     #[test]
+    fn occluded_scroll_recovers_before_the_hold_expires() {
+        let (pose, _, _) = sample();
+        let frame = RgbaImage::from_fn(120, 120, |x, y| {
+            let v = (x * 53 ^ y * 97 ^ (x * y * 13)) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let mut moved = RgbaImage::from_fn(120, 120, |x, y| *frame.get_pixel((x + 8).min(119), y));
+        add_markers(&mut moved);
+        let service = Corrections::new(None);
+        let mut session = Session::new(&service, vec![pose.route_idx], None);
+        let now = Instant::now();
+        let anchor = now - Duration::from_millis(215);
+        session.pose = Some((pose.clone(), anchor));
+        session.reference = Some((
+            high_pass(&minimap_patch(&frame, MOTION_GRID), 4),
+            now - Duration::from_millis(159),
+        ));
+        session.signature = Some(terrain_signature(&frame, 0, 0));
+        let (found, source) = session.locate(&moved, &service).unwrap();
+        assert!(matches!(source, MiniSource::Motion));
+        assert!((found.cx - pose.cx - 8. * pose.span_x / 120.).abs() < 0.00001);
+        assert_eq!(session.pose.as_ref().unwrap().1, anchor);
+    }
+
+    #[test]
     fn markers_cannot_anchor_blank_or_unrelated_terrain() {
         let (_, mut original, _) = sample();
         add_markers(&mut original);
@@ -1376,7 +1472,7 @@ mod tests {
         for mut changed in [RgbaImage::new(120, 120), other] {
             add_markers(&mut changed);
             let current = terrain_signature(&changed, 0, 0);
-            assert!(marker_motion(&changed, &previous, &current).is_none());
+            assert!(marker_motion(&changed, &previous, &current, 10).is_none());
         }
     }
 
