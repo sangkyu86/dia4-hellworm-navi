@@ -98,6 +98,19 @@ fn refine(hud: &RgbaImage, seed: &MiniLock, radius: i32, factors: &[f32]) -> Opt
     best
 }
 
+// A recent fix supplies a local scale. Try the adjacent sampling sizes
+// when exact-scale registration failed, without loading the global atlas.
+pub(super) fn recover(hud: &RgbaImage, old: &MiniLock) -> Option<MiniLock> {
+    let cells = old.span_x * templates()[old.route_idx].w as f32;
+    if cells < 12. {
+        return None;
+    }
+    let delta = 1. / cells;
+    refine(hud, old, 5, &[1., 1. - delta, 1. + delta])
+        .filter(|p| p.score >= 0.74 && near(old, p))
+        .or_else(|| atlas::recover_masked(hud, old))
+}
+
 pub(super) fn find(hud: &RgbaImage, cancelled: impl Fn() -> bool) -> Option<MiniLock> {
     // The larger context covers HUD patches crossing a regional map edge.
     if let Some(m) = atlas::find(hud, &cancelled) {

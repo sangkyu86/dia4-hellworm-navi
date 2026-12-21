@@ -199,9 +199,19 @@ impl Corrections {
                     // landmarks or the route tracker from an unconfirmed guess.
                     if job.routes.is_empty() {
                         let stale = || current.load(Ordering::Acquire) != job.generation;
-                        let pose = discovery::find(&job.frame, stale);
+                        let pose = discovery::find(&job.frame, stale)
+                            .map(|p| (p, job.captured, false))
+                            .or_else(|| {
+                                if stale() {
+                                    return None;
+                                }
+                                job.tab
+                                    .as_ref()?
+                                    .locate(&job.frame, None, None)
+                                    .map(|p| (p, job.captured, true))
+                            });
                         if !stale() {
-                            let _ = job.reply.send(pose.map(|p| (p, job.captured, false)));
+                            let _ = job.reply.send(pose);
                         }
                         continue;
                     }
@@ -475,14 +485,62 @@ impl Session {
         self
     }
 
+    pub fn before_tab(&self) -> Option<(MiniLock, Instant)> {
+        let (_, seen) = self.reference.as_ref()?;
+        let (pose, anchor) = self.pose.as_ref()?;
+        (seen.elapsed() < Duration::from_millis(300)
+            && anchor.elapsed() < Duration::from_millis(1500))
+        .then(|| (pose.clone(), *seen))
+    }
+
+    fn verify_near(&self, frame: &RgbaImage, old: &MiniLock) -> Option<MiniLock> {
+        self.tab
+            .as_ref()
+            .and_then(|tab| tab.recover_near(frame, old))
+            .or_else(|| discovery::recover(frame, old))
+            .filter(|p| {
+                p.score >= 0.74
+                    && ((p.cx - old.cx) / old.span_x).hypot((p.cy - old.cy) / old.span_y()) < 0.15
+            })
+    }
+
+    // Never publish a pre-Tab position. Use it once to verify the new frame.
+    pub fn resume(
+        &mut self,
+        frame: &RgbaImage,
+        hint: Option<(MiniLock, Instant)>,
+    ) -> Option<(MiniLock, MiniSource)> {
+        let (old, seen) = hint?;
+        if seen.elapsed() > Duration::from_secs(8) || !self.routes.contains(&old.route_idx) {
+            return None;
+        }
+        let lock = self.verify_near(frame, &old)?;
+        let now = Instant::now();
+        self.routes = vec![lock.route_idx];
+        self.reference = Some((high_pass(&minimap_patch(frame, MOTION_GRID), 4), now));
+        self.signature = Some(terrain_signature(frame, 0, 0));
+        self.last_fix = now;
+        self.last_change = now;
+        self.pose = Some((lock.clone(), now));
+        Some((lock, MiniSource::Absolute))
+    }
+
     pub fn discovering(&self) -> bool {
         self.routes.is_empty()
     }
 
     pub fn needs_reacquisition(&self) -> bool {
+        // After a proven loss, give local recovery several attempts, but
+        // do not spend the entire cold-start budget in one region. A reply
+        // already in flight gets a chance before switching generations.
+        let elapsed = self.last_fix.elapsed();
         !self.discovering()
             && self.pose.is_none()
-            && self.last_fix.elapsed() >= Duration::from_millis(1800)
+            && (elapsed >= Duration::from_millis(1800)
+                || (self.recovery.is_some()
+                    && !crate::resources::light()
+                    && (self.pending.is_none() || elapsed >= Duration::from_millis(800))
+                    && elapsed >= Duration::from_millis(600)))
     }
 
     fn discover(
@@ -496,10 +554,25 @@ impl Session {
                 return None;
             }
             self.pending = None;
-            if let Ok(Some((candidate, when, _))) = reply {
+            if let Ok(Some((candidate, when, from_tab))) = reply {
                 if when.elapsed() < Duration::from_secs(2) {
                     // This is a fresh capture, not another pass on the job frame.
-                    if let Some(lock) = discovery::confirm(frame, &candidate) {
+                    let confirmed = if from_tab {
+                        self.tab
+                            .as_ref()
+                            .and_then(|t| t.verify(frame, &candidate))
+                            .filter(|p| {
+                                ((p.cx - candidate.cx) / candidate.span_x)
+                                    .hypot((p.cy - candidate.cy) / candidate.span_y())
+                                    < 0.15
+                            })
+                    } else {
+                        discovery::confirm(frame, &candidate)
+                    };
+                    if let Some(lock) = confirmed {
+                        if self.tab.as_ref().is_some_and(|t| t.route != lock.route_idx) {
+                            self.tab = None;
+                        }
                         let now = Instant::now();
                         self.routes.push(lock.route_idx);
                         self.signature = Some(terrain_signature(frame, 0, 0));
@@ -513,6 +586,9 @@ impl Session {
                     }
                 }
             }
+        }
+        if self.last_fix.elapsed() >= Duration::from_secs(12) {
+            self.tab = None;
         }
         let interval = if crate::resources::light() { 1500 } else { 450 };
         if self
@@ -539,7 +615,7 @@ impl Session {
             routes: Vec::new(),
             seed: None,
             predicted: None,
-            tab: None,
+            tab: self.tab.clone(),
             frame: frame.clone(),
             captured: now,
             reply,
@@ -606,10 +682,7 @@ impl Session {
                 *observed = now;
                 source = Some(MiniSource::Motion);
             } else if observed.elapsed() < Duration::from_millis(180)
-                && (anchor.elapsed() < Duration::from_millis(900)
-                    // A unique pixel displacement can bridge a slow correction.
-                    // Never extend the anchor itself with relative motion.
-                    || (shift_px.is_some() && anchor.elapsed() < Duration::from_millis(1500)))
+                && anchor.elapsed() < Duration::from_millis(1500)
             {
                 let shift = shift_px
                     .map(|(dx, dy)| {
@@ -619,12 +692,15 @@ impl Session {
                         )
                     })
                     .or_else(|| {
-                        terrain_motion(prev, &grid).map(|(dx, dy)| {
-                            (
-                                dx as f32 / MOTION_GRID as f32,
-                                dy as f32 / MOTION_GRID as f32,
-                            )
-                        })
+                        let (x, y) = terrain_motion(prev, &grid)?;
+                        let dx = x as f32 / MOTION_GRID as f32;
+                        let dy = y as f32 / MOTION_GRID as f32;
+                        // Fast travel can exceed the +/-3 pixel signature search.
+                        // After 900ms require both patch votes and the full
+                        // overlapping terrain to agree. Do not refresh the anchor.
+                        (anchor.elapsed() < Duration::from_millis(900)
+                            || confirms_large_shift(prev, &grid, -dx, -dy))
+                        .then_some((dx, dy))
                     });
                 if let Some((dx, dy)) = shift {
                     pose.cx -= dx * pose.span_x;
@@ -639,7 +715,9 @@ impl Session {
                     if !(-0.15..=1.15).contains(&pose.cx) || !(-0.15..=1.15).contains(&pose.cy) {
                         source = None;
                     }
-                } else if observed.elapsed() < Duration::from_millis(150) {
+                } else if anchor.elapsed() < Duration::from_millis(900)
+                    && observed.elapsed() < Duration::from_millis(150)
+                {
                     // Retain the last trustworthy samples through brief occlusion.
                     // The observation timestamp still expires during a full cover.
                     source = Some(MiniSource::Held);
@@ -661,36 +739,42 @@ impl Session {
                 when.elapsed() < Duration::from_millis(700)
                     && (same_terrain(s, &signature) || visible_terrain(s, &signature).is_some())
             };
+            // An icon or scrolling can change the sparse samples just as
+            // the motion reference expires. A short gap can still supply
+            // a search centre, never a display position or queued result.
             let hint = self
                 .pose
                 .as_ref()
-                .filter(|_| {
-                    continuous
-                        || self
-                            .reference
-                            .as_ref()
-                            .zip(self.signature.as_ref())
-                            .is_some_and(|((_, t), s)| nearby(t, s))
+                .and_then(|(p, _)| {
+                    if continuous {
+                        return Some((p, false));
+                    }
+                    let (_, seen) = self.reference.as_ref()?;
+                    let sig = self.signature.as_ref()?;
+                    if nearby(seen, sig) {
+                        return Some((p, false));
+                    }
+                    (seen.elapsed() < Duration::from_millis(350)).then_some((p, true))
                 })
-                .map(|(p, _)| p)
                 .or_else(|| {
                     self.recovery
                         .as_ref()
                         .filter(|(_, t, s)| nearby(t, s))
-                        .map(|(p, _, _)| p)
+                        .map(|(p, _, _)| (p, false))
                 });
-            if let Some(old) = hint {
+            if let Some((old, changed)) = hint {
                 let recovered = self
-                    .tab
-                    .as_ref()
-                    .and_then(|tab| tab.verify_tracked(frame, old))
-                    .or_else(|| mini_local(frame, old, 4, &[1.], old.signed.signum() as i8))
-                    .filter(|p| {
-                        p.score >= 0.74
-                            && ((p.cx - old.cx) / old.span_x).hypot((p.cy - old.cy) / old.span_y())
-                                < 0.15
-                    });
+                    .verify_near(frame, old)
+                    .filter(|p| !changed || p.score >= 0.82);
                 if let Some(lock) = recovered {
+                    #[cfg(debug_assertions)]
+                    if changed && std::env::var_os("DIA4_TRACE_HUD").is_some() {
+                        println!(
+                            "HUD gap recovered route={} score={:.2}",
+                            templates()[lock.route_idx].id,
+                            lock.score
+                        );
+                    }
                     self.last_fix = now;
                     self.recovery = None;
                     self.pose = Some((lock, now));
@@ -762,6 +846,15 @@ impl Session {
         // Consume an already delivered correction first: it was verified on
         // this frame and can prevent an unnecessary full-region restart.
         if source.is_none() && self.pose.is_some() {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("DIA4_TRACE_HUD").is_some() {
+                if let (Some((p, anchor)), Some((_, seen))) = (&self.pose, &self.reference) {
+                    println!("HUD loss route={} anchor_ms={} observed_ms={} tab={} shift={:?} score={:.2} span={:.3} edge={} pending={}",
+                        templates()[p.route_idx].id, anchor.elapsed().as_millis(), seen.elapsed().as_millis(),
+                        self.tab.is_some(), shift_px, p.score, p.span_x,
+                        !(0.0..=1.0).contains(&p.cx) || !(0.0..=1.0).contains(&p.cy), self.pending.is_some());
+                }
+            }
             let recovery = self
                 .pose
                 .take()
@@ -773,8 +866,23 @@ impl Session {
             self.tab = tab;
             self.recovery = recovery;
         }
+        // While terrain motion is uncertain, give the correction worker
+        // another chance before the 150ms display grace expires.
+        let urgent = !crate::resources::light()
+            && (matches!(source, Some(MiniSource::Held))
+                || self
+                    .pose
+                    .as_ref()
+                    .is_some_and(|(_, t)| !unchanged && t.elapsed() >= Duration::from_millis(700)));
         let interval = Duration::from_millis(match (&self.pose, &self.tab) {
+            (Some(_), _) if urgent => 50,
             (Some(_), _) => 100,
+            (None, Some(_))
+                if !crate::resources::light()
+                    && self.last_fix.elapsed() < Duration::from_millis(450) =>
+            {
+                90
+            }
             (None, Some(_)) => 250,
             (None, None) => 45,
         });
@@ -788,7 +896,14 @@ impl Session {
                     .seed
                     .filter(|(_, t)| t.elapsed() < Duration::from_secs(3))
                     .map(|(p, _)| p),
-                predicted: self.pose.as_ref().map(|(p, _)| p.clone()),
+                predicted: self.pose.as_ref().map(|(p, _)| p.clone()).or_else(|| {
+                    // A search prior only. A new generation still needs both
+                    // a measured candidate and confirmation on fresh pixels.
+                    self.recovery
+                        .as_ref()
+                        .filter(|(_, t, _)| t.elapsed() < Duration::from_millis(900))
+                        .map(|(p, _, _)| p.clone())
+                }),
                 frame: frame.clone(),
                 captured: now,
                 reply,
@@ -1057,6 +1172,24 @@ mod tests {
         }
         s.pose = None;
         s.last_fix = Instant::now() - Duration::from_secs(3);
+        assert!(s.needs_reacquisition());
+    }
+
+    #[test]
+    fn only_a_confirmed_loss_can_escalate_early_and_pending_work_is_preserved() {
+        let (pose, frame, _) = sample();
+        let service = Corrections::new(None);
+        let mut s = Session::new(&service, vec![pose.route_idx], None);
+        s.last_fix = Instant::now() - Duration::from_millis(720);
+        assert!(!s.needs_reacquisition());
+        s.recovery = Some((pose, s.last_fix, terrain_signature(&frame, 0, 0)));
+        assert_eq!(s.needs_reacquisition(), !crate::resources::light());
+        let (_tx, rx) = mpsc::channel();
+        s.pending = Some(rx);
+        assert!(!s.needs_reacquisition());
+        s.last_fix = Instant::now() - Duration::from_millis(810);
+        assert_eq!(s.needs_reacquisition(), !crate::resources::light());
+        s.last_fix = Instant::now() - Duration::from_secs(2);
         assert!(s.needs_reacquisition());
     }
 
@@ -1332,6 +1465,29 @@ mod tests {
     }
 
     #[test]
+    fn fast_scroll_needs_full_terrain_confirmation_after_a_slow_correction() {
+        let (pose, _, _) = sample();
+        let terrain = RgbaImage::from_fn(216, 192, |x, y| {
+            let v = ((x / 4 * 53 ^ y / 4 * 97 ^ (x / 4 * (y / 4) * 13)) % 182 + 35) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let frame = image::imageops::crop_imm(&terrain, 0, 0, 192, 192).to_image();
+        let moved = image::imageops::crop_imm(&terrain, 12, 0, 192, 192).to_image();
+        let svc = Corrections::new(None);
+        let mut s = Session::new(&svc, vec![pose.route_idx], None);
+        let now = Instant::now();
+        let anchor = now - Duration::from_millis(1090);
+        s.pose = Some((pose.clone(), anchor));
+        s.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), now));
+        s.signature = Some(terrain_signature(&frame, 0, 0));
+        let (found, source) = s.locate(&moved, &svc).expect("confirmed scroll");
+        assert!(matches!(source, MiniSource::Motion));
+        assert!((found.cx - pose.cx - 12. * pose.span_x / 192.).abs() < 0.00001);
+        assert_eq!(s.pose.as_ref().unwrap().1, anchor);
+        assert!(s.locate(&RgbaImage::new(192, 192), &svc).is_none());
+    }
+
+    #[test]
     fn fresh_local_match_bridges_motion_timeout() {
         let (pose, frame, _) = sample();
         let service = Corrections::new(None);
@@ -1343,6 +1499,35 @@ mod tests {
         assert!(matches!(source, MiniSource::Absolute));
         assert_eq!(found.route_idx, pose.route_idx);
         assert!((found.cx - pose.cx).abs() < 0.01 && (found.cy - pose.cy).abs() < 0.01);
+    }
+
+    #[test]
+    fn return_from_tab_requires_a_fresh_local_match_on_the_same_route() {
+        let (pose, frame, _) = sample();
+        let svc = Corrections::new(None);
+        let mut old = Session::new(&svc, vec![pose.route_idx], None);
+        let now = Instant::now();
+        old.pose = Some((pose.clone(), now));
+        old.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), now));
+        let hint = old.before_tab().unwrap();
+        drop(old);
+        let other = route_index("scosglen-marowen").unwrap();
+        let mut wrong = Session::new(&svc, vec![other], None);
+        assert!(wrong.resume(&frame, Some(hint.clone())).is_none());
+        let mut new = Session::new(&svc, vec![pose.route_idx], None);
+        let blank = RgbaImage::new(120, 120);
+        assert!(new.resume(&blank, Some(hint.clone())).is_none());
+        assert!(new
+            .resume(&sample_at(other, 0.4, 0.4).1, Some(hint.clone()))
+            .is_none());
+        assert!(new
+            .resume(&frame, Some((pose.clone(), now - Duration::from_secs(9))))
+            .is_none());
+        assert!(new.pose.is_none());
+        let (verified, source) = new.resume(&frame, Some(hint)).unwrap();
+        assert!(matches!(source, MiniSource::Absolute));
+        assert_eq!(verified.route_idx, pose.route_idx);
+        assert!(new.locate(&frame, &svc).is_some());
     }
 
     #[test]
@@ -1363,6 +1548,38 @@ mod tests {
             assert!(matches!(source, MiniSource::Absolute));
             assert_eq!(found.route_idx, pose.route_idx);
             assert!((found.cx - pose.cx).abs() < 0.01 && (found.cy - pose.cy).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn scroll_during_a_capture_gap_needs_a_new_absolute_measurement() {
+        let (pose, frame, _) = sample();
+        let (moved, shifted, _) = sample_at(pose.route_idx, pose.cx + pose.span_x / 12., pose.cy);
+        let signature = terrain_signature(&frame, 0, 0);
+        let next = terrain_signature(&shifted, 0, 0);
+        assert!(!same_terrain(&signature, &next) && visible_terrain(&signature, &next).is_none());
+        let service = Corrections::new(None);
+        for (age, image, ok) in [
+            (184, &shifted, true),
+            (500, &shifted, false),
+            (184, &RgbaImage::new(120, 120), false),
+            (
+                184,
+                &sample_at(route_index("skovos-east").unwrap(), 0.5, 0.5).1,
+                false,
+            ),
+        ] {
+            let mut s = Session::new(&service, vec![pose.route_idx], None);
+            let old = Instant::now() - Duration::from_millis(age);
+            s.pose = Some((pose.clone(), old));
+            s.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), old));
+            s.signature = Some(signature);
+            let result = s.locate(image, &service);
+            assert_eq!(result.is_some(), ok, "gap {age}ms");
+            if let Some((lock, source)) = result {
+                assert!(matches!(source, MiniSource::Absolute));
+                assert!((lock.cx - moved.cx).abs() < 0.003 && lock.score >= 0.82);
+            }
         }
     }
 

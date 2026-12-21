@@ -138,6 +138,48 @@ impl TabTerrain {
             .filter(|m| m.score >= 0.74)
     }
 
+    // On a missed correction, recheck neighboring sampling sizes and a
+    // slightly wider local area before discarding a verified Tab reference.
+    pub(super) fn recover_near(&self, hud: &RgbaImage, p: &MiniLock) -> Option<MiniLock> {
+        if self.route != p.route_idx {
+            return None;
+        }
+        if let Some(lock) = self.verify_tracked(hud, p) {
+            return Some(lock);
+        }
+        let size = (p.span_x * self.rect.2).round() as usize;
+        if !(12..=100).contains(&size) {
+            return None;
+        }
+        let radius = ((size as f32 * 0.15).ceil() as i32).clamp(4, 9);
+        let mut best: Option<MiniLock> = None;
+        for n in [size, size - 1, size + 1, size - 2, size + 2] {
+            if (n.abs_diff(size) as f32) > size as f32 * 0.09 {
+                continue;
+            }
+            let Some(lock) = self.scan(hud, n, Some(((p.cx, p.cy), radius)), None) else {
+                continue;
+            };
+            if lock.score < 0.78
+                || ((lock.cx - p.cx) / p.span_x).hypot((lock.cy - p.cy) / p.span_y()) >= 0.15
+            {
+                continue;
+            }
+            if let Some(old) = &best {
+                if (old.score - lock.score).abs() < 0.035
+                    && ((lock.cx - old.cx) / p.span_x).hypot((lock.cy - old.cy) / p.span_y()) > 0.08
+                {
+                    return None;
+                }
+                if old.score >= lock.score {
+                    continue;
+                }
+            }
+            best = Some(lock);
+        }
+        best
+    }
+
     // Restrict extra masking to a previously tracked location. A global
     // lookup must still pass the full unmodified ambiguity checks.
     pub(super) fn verify_tracked(&self, hud: &RgbaImage, p: &MiniLock) -> Option<MiniLock> {
@@ -148,34 +190,7 @@ impl TabTerrain {
         if p.route_idx != self.route || size < 10 || size >= self.grid.w.min(self.grid.h) {
             return None;
         }
-        let mut patch = masked_patch(hud, size, 0.18);
-        // Detect icons before averaging colors. Even one bright edge can
-        // dominate a cell on dark terrain. Exclude the entire affected cell.
-        let (w, h) = hud.dimensions();
-        let mut changed = false;
-        for (i, mask) in patch.m.iter_mut().enumerate() {
-            if *mask == 0. {
-                continue;
-            }
-            let x = i % size;
-            let y = i / size;
-            let col = |n: usize| (w as usize * n / size) as u32;
-            let row = |n: usize| (h as usize * n / size) as u32;
-            let marker = (row(y)..row(y + 1)).any(|v| {
-                (col(x)..col(x + 1)).any(|u| {
-                    let [r, g, b, _] = hud.get_pixel(u, v).0;
-                    let peak = r.max(g).max(b);
-                    peak >= 222 || (peak >= 135 && peak - r.min(g).min(b) >= 90)
-                })
-            });
-            if marker {
-                *mask = 0.;
-                changed = true;
-            }
-        }
-        if !changed {
-            return None;
-        }
+        let patch = icon_masked_patch(hud, size)?;
         // slide_patch additionally requires at least 30% of the whole square.
         self.scan_patch(&patch, Some(((p.cx, p.cy), 3)), None)
             .filter(|m| {
@@ -518,6 +533,34 @@ mod tests {
         assert!((m.cy - (198. / 480. - y) / h).abs() < 0.012);
         assert!((m.span_x - 80. / (800. * w)).abs() < 0.008);
         assert!(tab.verify(&hud, &m).is_some());
+        // A global search must still consult the last verified Tab terrain
+        // when the built-in guide has no match for this synthetic region.
+        let service = session::Corrections::new(None);
+        let mut search = session::Session::new(&service, vec![], None).with_tab_terrain(Some(
+            std::sync::Arc::new(TabTerrain::capture(&terrain, &pose, route).unwrap()),
+        ));
+        let start = std::time::Instant::now();
+        loop {
+            if let Some((lock, _)) = search.locate(&hud, &service) {
+                assert_eq!(lock.route_idx, route);
+                assert!((lock.cx - m.cx).abs() < 0.01);
+                break;
+            }
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "Tab fallback after global search"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut off_scale = m.clone();
+        off_scale.span_x += 2. / tab.rect.2;
+        let recovered = tab
+            .recover_near(&hud, &off_scale)
+            .expect("nearby Tab sampling size");
+        assert!((recovered.cx - m.cx).abs() < 0.01 && (recovered.cy - m.cy).abs() < 0.01);
+        assert!(tab
+            .recover_near(&RgbaImage::new(160, 160), &off_scale)
+            .is_none());
         let mut marked = hud.clone();
         for (u, v, pixel) in marked.enumerate_pixels_mut() {
             for (x, y) in [(47, 47), (112, 48), (47, 111)] {
@@ -547,4 +590,36 @@ mod tests {
         let repeated = TabTerrain::capture(&repeated, &pose, route).unwrap();
         assert!(repeated.locate(&hud, None, None).is_none());
     }
+}
+
+pub(super) fn icon_masked_patch(hud: &RgbaImage, size: usize) -> Option<Grid> {
+    let mut patch = masked_patch(hud, size, 0.18);
+    // Detect icons before averaging colors. Even one bright edge can
+    // dominate a cell on dark terrain. Exclude the entire affected cell.
+    let (w, h) = hud.dimensions();
+    let mut changed = false;
+    for (i, mask) in patch.m.iter_mut().enumerate() {
+        if *mask == 0. {
+            continue;
+        }
+        let x = i % size;
+        let y = i / size;
+        let col = |n: usize| (w as usize * n / size) as u32;
+        let row = |n: usize| (h as usize * n / size) as u32;
+        let marker = (row(y)..row(y + 1)).any(|v| {
+            (col(x)..col(x + 1)).any(|u| {
+                let [r, g, b, _] = hud.get_pixel(u, v).0;
+                let peak = r.max(g).max(b);
+                peak >= 222 || (peak >= 135 && peak - r.min(g).min(b) >= 90)
+            })
+        });
+        if marker {
+            *mask = 0.;
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(patch)
 }

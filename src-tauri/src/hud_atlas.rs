@@ -6,8 +6,8 @@ struct Map {
     detail: Detail,
     levels: [Grid; 2],
 }
+static CACHE: OnceLock<Vec<Option<Map>>> = OnceLock::new();
 fn maps() -> &'static [Option<Map>] {
-    static CACHE: OnceLock<Vec<Option<Map>>> = OnceLock::new();
     CACHE.get_or_init(|| {
         templates()
             .iter()
@@ -321,6 +321,60 @@ pub(super) fn find(hud: &RgbaImage, cancelled: &impl Fn() -> bool) -> Option<Min
         }
     }
     Some(first.clone())
+}
+
+// Only revisit a known position. Never warm up the atlas on the tracking thread.
+pub(super) fn recover_masked(hud: &RgbaImage, p: &MiniLock) -> Option<MiniLock> {
+    let g = &CACHE.get()?.get(p.route_idx)?.as_ref()?.full;
+    let size = (p.span_x * g.w as f32).round() as usize;
+    if !(12..=85).contains(&size) {
+        return None;
+    }
+    let patch = tab_terrain::icon_masked_patch(hud, size)?;
+    if !texture(&patch) {
+        return None;
+    }
+    let mut patches = HashMap::from([(size, patch)]);
+    let m = refine(g, hud, p, &mut patches, 5, 0)?;
+    if m.score < 0.82 || !near(&m, p) || edge_score(g, &patches[&size], &m)? < 0.68 {
+        return None;
+    }
+    Some(MiniLock {
+        source: TerrainSource::Luminance,
+        ..m
+    })
+}
+
+#[test]
+fn masked_recovery_needs_real_terrain_beneath_icons() {
+    let route_idx = route_index("skovos-east").unwrap();
+    let g = &maps()[route_idx].as_ref().unwrap().full;
+    let p = MiniLock {
+        route_idx,
+        source: TerrainSource::Luminance,
+        cx: 146. / g.w as f32,
+        cy: 86. / g.h as f32,
+        span_x: 32. / g.w as f32,
+        score: 1.,
+        signed: 1.,
+    };
+    let sample = |terrain: bool| {
+        RgbaImage::from_fn(160, 160, |x, y| {
+            let v = if terrain {
+                g.v[(70 + y as usize / 5) * g.w + 130 + x as usize / 5] as u8
+            } else {
+                50
+            };
+            if (x.abs_diff(35) < 9 || x.abs_diff(125) < 9) && y.abs_diff(80) < 9 {
+                image::Rgba([255, 135, 0, 255])
+            } else {
+                image::Rgba([v, v, v, 255])
+            }
+        })
+    };
+    let lock = recover_masked(&sample(true), &p).unwrap();
+    assert!((lock.cx - p.cx).abs() < 0.001 && (lock.cy - p.cy).abs() < 0.001);
+    assert!(recover_masked(&sample(false), &p).is_none());
 }
 
 pub(super) fn confirm(hud: &RgbaImage, p: &MiniLock) -> Option<MiniLock> {

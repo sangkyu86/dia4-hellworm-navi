@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "dia4-overlay"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cc",
  "flate2",

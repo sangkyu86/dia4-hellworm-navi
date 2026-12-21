@@ -55,6 +55,9 @@ pub struct WorkerShared {
     pub overlay_hwnd: AtomicIsize,
     /// Last game capture result, retained while the tray has focus.
     pub capture_status: std::sync::atomic::AtomicU8,
+    pub bar_jitter: std::sync::atomic::AtomicU32,
+    pub hud_losses: std::sync::atomic::AtomicU32,
+    pub last_hud_gap_ms: std::sync::atomic::AtomicU32,
     pub thread: std::sync::OnceLock<std::thread::Thread>,
     pub republish: AtomicBool,
 }
@@ -67,6 +70,9 @@ impl Default for WorkerShared {
             route_changed: AtomicBool::new(false),
             overlay_hwnd: AtomicIsize::new(0),
             capture_status: Default::default(),
+            bar_jitter: Default::default(),
+            hud_losses: Default::default(),
+            last_hud_gap_ms: Default::default(),
             thread: Default::default(),
             republish: AtomicBool::new(false),
         }
@@ -220,6 +226,17 @@ impl TabSelection {
         }
     }
 
+    fn capture_interrupted(&mut self, black_count: u8, now: Instant) {
+        self.hud = None;
+        if black_count >= 3 {
+            // A sustained blackout can be a waypoint transition. Do not
+            // restrict the next HUD scan to the region before the load.
+            *self = Self::default();
+        } else {
+            self.leave_tab(false, now);
+        }
+    }
+
     fn leave_tab(&mut self, gameplay: bool, now: Instant) {
         if !gameplay && !self.verified_tab.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
             // A missed HUD probe must not erase a confirmed route. Discard the
@@ -263,6 +280,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
 
     let corrections = Corrections::new(cache);
     let mut mini: Option<Session> = None;
+    let mut before_tab = None;
     let mut selection = TabSelection::default();
     let mut map_open = false;
     let mut dungeon = DungeonMap::default();
@@ -278,7 +296,10 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
     let mut last_override = None;
     let mut was_active = false;
     let mut black_count = 0u8;
+    let mut hud_gap = None;
     let mut bars = (0u32,0u32);
+    let mut pending_bars = None;
+    let mut first_view_check = true;
     let mut checked_memory = long_ago;
     while !shared.stopping.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
@@ -303,6 +324,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         let pin = cfg.manual_route_id.as_deref().and_then(automatch::route_index);
         if pin != last_pin || layout_changed || active != was_active || route_changed || cfg.minimap_rect != last_override {
             mini = None;
+            before_tab = None;
             tracked_rect = None;
             last_pin = pin;
             last_override = cfg.minimap_rect;
@@ -310,6 +332,8 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         if layout_changed || active != was_active || route_changed {
             black_count = 0;
             bars = (0,0);
+            pending_bars = None;
+            first_view_check = true;
             if !win.found { shared.capture_status.store(0, Ordering::Relaxed); }
             selection.hud = None;
             selection.player = None;
@@ -322,9 +346,16 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             dungeon.leave_map();
             last_layers = long_ago;
         }
-        // On ultrawide clients also remeasure letterboxing periodically.
-        let mut fast_rect = tracked_rect.take().filter(|_| (bars == (0,0) && i64::from(win.width) <= 2*i64::from(win.height) && 9*i64::from(win.width)>=16*i64::from(win.height))
-            || last_full_capture.elapsed() < Duration::from_secs(2));
+        let standard = bars == (0,0) && i64::from(win.width) <= 2*i64::from(win.height)
+            && 9*i64::from(win.width)>=16*i64::from(win.height);
+        // A single early retry on an unresolved narrow client avoids tracking
+        // the wrong crop for two seconds when the game is still fading in.
+        let check_after = if pending_bars.is_some() || (first_view_check && bars == (0,0)) {
+            HUD_RECHECK
+        } else { Duration::from_secs(2) };
+        let tracked_once = tracked_rect.is_some();
+        let mut fast_rect = tracked_rect.take().filter(|_| standard || last_full_capture.elapsed() < check_after);
+        if tracked_once && fast_rect.is_none() { first_view_check = false; }
         let probe_due = last_probe.elapsed() >= HUD_RECHECK;
         let mut ev = AutoVisionEvent {
             pinned_route_id: pin.or(selection.automatic).map(|i: usize| automatch::templates()[i].id.clone()),
@@ -347,6 +378,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         }
         was_active = active;
         if !active {
+            hud_gap = None;
             ev.status = if !cfg.enabled {
                 "자동 계산 꺼짐".into()
             } else if !win.found {
@@ -382,9 +414,15 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         })();
         let capture = capture.and_then(|frame| {
             let frame = if fast_rect.is_none() {
-                let detected = crate::vision::horizontal_bars(&frame);
+                let measured = crate::vision::horizontal_bars(&frame);
+                let stable = crate::vision::stable_bars(&frame, bars, measured);
+                let detected = crate::vision::confirm_bars(bars, stable, &mut pending_bars);
+                if detected != measured {
+                    shared.bar_jitter.fetch_add(1, Ordering::Relaxed);
+                }
                 if detected != bars {
                     bars = detected;
+                    before_tab = None;
                     mini = None;
                     world.leave(false);
                     map_open = false;
@@ -414,11 +452,14 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             Err(e) => {
                 shared.capture_status.store(if black_count >= 3 { 3 } else { 2 }, Ordering::Relaxed);
                 mini = None;
-                selection.leave_tab(false, Instant::now());
+                before_tab = None;
+                selection.capture_interrupted(black_count, Instant::now());
+                ev.pinned_route_id = pin.or(selection.automatic).map(|i| automatch::templates()[i].id.clone());
                 map_open = false;
                 world.leave(false);
                 dungeon.leave_map();
                 last_layers = long_ago;
+                hud_gap = None;
                 ev.status = format!("화면 캡처 실패: {e}");
                 if cfg.visible { ev.publish(&send,&mut last_event); }
                 std::thread::park_timeout(Duration::from_millis(500));
@@ -452,13 +493,18 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             last_layers = long_ago;
         }
 
+        if state == "other" || dungeon.hidden {
+            before_tab = None;
+        }
         if state == "world_map" && dungeon.seen_this_opening {
             mini = None;
             selection = TabSelection::default();
             world.leave(false);
             ev.status = "던전 · 미니맵 경로 숨김".into();
         } else if state == "world_map" {
-            mini = None;
+            if let Some(session) = mini.take() {
+                before_tab = session.before_tab();
+            }
             let hud = selection.recent_hud(tick_start);
             let lock = world.locate_with_hud(&frame, &candidate_routes(&cfg), hud).cloned();
             ev.best_world_score = world.score;
@@ -527,7 +573,8 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         } else if let Some(rect) = tracked_rect {
             if pin.is_none() && mini.as_ref().is_some_and(Session::needs_reacquisition) {
                 // A portal or an old Tab seed must not keep searching one region forever.
-                mini = None;
+                let terrain = selection.terrain.take();
+                mini = Some(Session::new(&corrections, vec![], None).with_tab_terrain(terrain));
                 selection = TabSelection::default();
             }
             if cfg.visible || pin.is_some() || mini.as_ref().is_some_and(|s| !s.discovering()) {
@@ -548,7 +595,9 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     Session::new(&corrections, selection.hud_routes(pin), selection.player)
                         .with_tab_terrain(selection.terrain.clone())
                 });
-                if let Some((m, source)) = tracker.locate(patch, &corrections) {
+                let found = tracker.resume(patch, before_tab.take())
+                    .or_else(|| tracker.locate(patch, &corrections));
+                if let Some((m, source)) = found {
                     if !matches!(source, automatch::MiniSource::Held) {
                         selection.hud = Some((m.route_idx, tick_start));
                     }
@@ -582,6 +631,18 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                 (now.x, now.y, now.width, now.height) != (win.x, win.y, win.width, win.height) {
                 continue;
             }
+        }
+        // Count only interruptions inside uninterrupted, visible gameplay.
+        if !cfg.visible || state != "in_game" || dungeon.hidden || route_changed || layout_changed {
+            hud_gap = None;
+        } else if ev.minimap.is_some() {
+            if let Some(start) = hud_gap.take() {
+                let ms = tick_start.saturating_duration_since(start).as_millis();
+                shared.last_hud_gap_ms.store(ms.min(u32::MAX as u128) as u32, Ordering::Relaxed);
+            }
+        } else if hud_gap.is_none() && last_event.as_ref().is_some_and(|e| e.minimap.is_some()) {
+            hud_gap = Some(tick_start);
+            shared.hud_losses.fetch_add(1, Ordering::Relaxed);
         }
         if cfg.visible { ev.publish(&send,&mut last_event); }
 
@@ -692,6 +753,22 @@ mod dungeon_tests {
         tab.hud = Some((east, now));
         tab.open_map(now + Duration::from_secs(3));
         assert_eq!(tab.automatic, None);
+    }
+
+    #[test]
+    fn loading_releases_the_previous_region_but_a_single_miss_does_not() {
+        let now = Instant::now();
+        let route = automatch::route_index("scosglen-marowen").unwrap();
+        let mut selection = TabSelection {
+            automatic: Some(route), hud: Some((route, now)), candidates: vec![route],
+            player: Some(((0.2, 0.3), now)), verified_tab: Some(now), ..Default::default()
+        };
+        selection.capture_interrupted(1, now);
+        assert_eq!(selection.hud_routes(None), [route]);
+        selection.capture_interrupted(3, now);
+        assert!(selection.hud_routes(None).is_empty());
+        assert!(selection.player.is_none() && selection.hud.is_none());
+        assert_eq!(selection.hud_routes(Some(route)), [route]);
     }
 
     #[test]

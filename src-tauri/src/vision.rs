@@ -90,14 +90,63 @@ pub(crate) fn horizontal_bars(frame: &RgbaImage) -> (u32,u32) {
     let depth = |bottom:bool| {
         let row=|d| if bottom {h-1-d} else {d};
         let limit=((h-300)/2).min(h/3);
-        let d=(0..=limit).find(|&d|lit(row(d))>1)?;
-        if d<3 || (1..=6).filter(|i|lit(row(d+i))>=6).count()<4 {return None;}
-        Some(d)
+        // A thin highlight in a border can precede the real game edge.
+        // Skip isolated rows but never skip a sustained lit area at the edge.
+        let d = (0..=limit).find(|&d| {
+            let count = lit(row(d));
+            count > 1 && (1..=6).filter(|i| lit(row(d+i)) >= 6).count() >= 4
+        })?;
+        (d >= 3).then_some(d)
     };
     match (depth(false),depth(true)) {
         (Some(a),Some(b)) if a.abs_diff(b)<=2 => (a,b),
         _ => (0,0),
     }
+}
+
+/// Keep a fixed HUD crop through edge noise on an unchanged client. The
+/// worker clears the previous measurement whenever the client is resized.
+pub(crate) fn stable_bars(frame: &RgbaImage, previous: (u32, u32), measured: (u32, u32)) -> (u32, u32) {
+    let (top, bottom) = previous;
+    let (w, h) = frame.dimensions();
+    if top < 3 || bottom < 3 || w < 400 || h < top + bottom + 300 {
+        return measured;
+    }
+    if top.abs_diff(measured.0) <= 2 && bottom.abs_diff(measured.1) <= 2 {
+        return previous;
+    }
+    if measured == (0, 0) {
+        // A dark scene can obscure the boundary. Require both old bands
+        // to remain dark, including near their inner edges.
+        let dark = |y| (1..32).filter(|i| {
+            let p = frame.get_pixel(w * i / 32, y);
+            p[0].max(p[1]).max(p[2]) <= 8
+        }).count() >= 29;
+        if [top / 2, top - 3, h - 1 - bottom / 2, h - bottom + 2].into_iter().all(dark) {
+            return previous;
+        }
+    }
+    measured
+}
+
+/// An unchanged window can have a single bright frame at a letterbox edge.
+/// Confirm small boundary changes on a second capture, without delaying a
+/// resize (the worker clears previous and pending on client changes).
+pub(crate) fn confirm_bars(
+    previous: (u32, u32),
+    detected: (u32, u32),
+    pending: &mut Option<(u32, u32)>,
+) -> (u32, u32) {
+    let prior = pending.take();
+    if previous == detected || previous == (0, 0) || detected == (0, 0)
+        || previous.0.abs_diff(detected.0).max(previous.1.abs_diff(detected.1)) > 8 {
+        return detected;
+    }
+    if prior.is_some_and(|(a,b)| a.abs_diff(detected.0) <= 1 && b.abs_diff(detected.1) <= 1) {
+        return detected;
+    }
+    *pending = Some(detected);
+    previous
 }
 
 /// Drop whole rows in place, keeping a single capture allocation.
@@ -279,6 +328,41 @@ mod screen_tests {
         assert_eq!(horizontal_bars(&window),(0,0));
         image::imageops::replace(&mut window,&game,0,0);
         assert_eq!(horizontal_bars(&window),(0,0));
+    }
+
+    #[test]
+    fn letterbox_jitter_preserves_the_hud_but_real_changes_take_effect() {
+        let view = |top: u32, bottom: u32| RgbaImage::from_fn(1516, 981, |_, y| {
+            let value = if y < top || y >= 981 - bottom { 0 } else { 42 };
+            Rgba([value, value, value, 255])
+        });
+        let stable_bars = |frame: &RgbaImage, prev| super::stable_bars(frame, prev, horizontal_bars(frame));
+        let original = (16, 17);
+        assert_eq!(stable_bars(&view(16, 17), (0, 0)), original);
+        let mut noisy = view(16,17);
+        for x in 0..1516 { noisy.put_pixel(x, 5, Rgba([24,24,24,255])); }
+        assert_eq!(horizontal_bars(&noisy), original);
+        for (top, bottom) in [(16, 16), (17, 16), (18, 18), (17, 20)] {
+            assert_eq!(stable_bars(&view(top, bottom), original), original);
+        }
+        assert_eq!(stable_bars(&view(0, 0), original), (0, 0));
+        assert_eq!(stable_bars(&view(30, 30), original), (30, 30));
+        assert_eq!(stable_bars(&view(4, 12), original), (0, 0));
+    }
+
+    #[test]
+    fn transient_three_pixel_hud_resize_does_not_drop_a_route() {
+        let mut pending = None;
+        let old = (16,17);
+        let transient = (16,14);
+        assert_eq!(confirm_bars(old,transient,&mut pending),old);
+        assert_eq!(confirm_bars(old,old,&mut pending),old);
+        assert_eq!(pending,None);
+        assert_eq!(confirm_bars(old,transient,&mut pending),old);
+        assert_eq!(confirm_bars(old,transient,&mut pending),transient);
+        assert_eq!(confirm_bars(old,(40,40),&mut pending),(40,40));
+        assert_eq!(confirm_bars(old,(0,0),&mut pending),(0,0));
+        assert_eq!(confirm_bars((0,0),old,&mut pending),old);
     }
 
     #[test]
