@@ -249,7 +249,7 @@ pub(super) fn hud_candidates(scores: &[f32], threshold: f32, hits: &mut Vec<usiz
 }
 
 pub(super) fn hud_scores(level: &Grid, patch: &Grid, side: usize, scores: &mut Vec<f32>) -> bool {
-    if !available() || side == 0 || side > level.w.min(level.h) || (patch.w, patch.h) != (12, 12) {
+    if side == 0 || side > level.w.min(level.h) || (patch.w, patch.h) != (12, 12) {
         return false;
     }
     let cols = level.w - side + 1;
@@ -295,6 +295,36 @@ pub(super) fn hud_scores(level: &Grid, patch: &Grid, side: usize, scores: &mut V
     scores.resize(rows * cols, 0.);
     assert_eq!(patch.m.len(), 144);
     assert_eq!(level.v.len(), level.w * level.h);
+    if !available() {
+        // Keep the same sample origins on CPUs without AVX2. Independent
+        // accumulators let LLVM use baseline x64 vector instructions.
+        for (row, out) in scores.chunks_exact_mut(cols).enumerate() {
+            for col in (0..cols).step_by(8) {
+                let start = col.min(cols - 8);
+                let base = row * level.w + start;
+                let (mut sums, mut sq, mut cross) = ([0f32; 8], [0f32; 8], [0f32; 8]);
+                for sample in &samples[..count] {
+                    let offset = base + sample.offset as usize;
+                    let block = &level.v[offset..offset + 8];
+                    for i in 0..8 {
+                        let v = block[i];
+                        sums[i] += v;
+                        sq[i] += v * v;
+                        cross[i] += sample.value * v;
+                    }
+                }
+                for i in 0..8 {
+                    let variance = sq[i] - sums[i] * sums[i] / count as f32;
+                    out[start + i] = if variance > 0. {
+                        cross[i] / variance.sqrt()
+                    } else {
+                        0.
+                    };
+                }
+            }
+        }
+        return true;
+    }
     // SAFETY: projected patch offsets are inside side x side. Both dimensions
     // include the entire final patch, with at least sixteen origins per row.
     unsafe {

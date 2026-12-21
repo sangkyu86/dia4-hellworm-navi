@@ -14,6 +14,11 @@ pub(super) struct Health {
     pub raise: bool,
     pub map_expected: bool,
     active: String,
+    last_tab: String,
+    tab_peak: f32,
+    hud_peak: f32,
+    was_tab: bool,
+    tab_time: Option<Instant>,
 }
 
 fn yes(value: bool) -> &'static str {
@@ -34,6 +39,11 @@ impl Health {
             raise: true,
             map_expected: false,
             active: "아직 없음".into(),
+            last_tab: "감지 이력 없음".into(),
+            tab_peak: 0.,
+            hud_peak: 0.,
+            was_tab: false,
+            tab_time: None,
         }
     }
 
@@ -41,6 +51,29 @@ impl Health {
         if event.window.found && event.window.is_foreground {
             // Never include screenshots, window titles, OCR content or file paths.
             use std::fmt::Write;
+            let tab = event.screen_state == "world_map";
+            if tab {
+                if !self.was_tab {
+                    self.tab_peak = 0.;
+                }
+                self.tab_peak = self.tab_peak.max(event.best_world_score);
+                self.tab_time = Some(Instant::now());
+                self.last_tab.clear();
+                let _ = write!(
+                    self.last_tab,
+                    "{}x{} / {} / 최고 {:.2} / 플레이어 {}",
+                    event.window.width,
+                    event.window.height,
+                    event.status,
+                    self.tab_peak,
+                    yes(event
+                        .world_map
+                        .as_ref()
+                        .is_some_and(|m| m.player_on_map.is_some()))
+                );
+            }
+            self.was_tab = tab;
+            self.hud_peak = self.hud_peak.max(event.best_minimap_score);
             self.active.clear();
             let _ = write!(
                 self.active,
@@ -100,14 +133,14 @@ impl Interface {
                 "게임 감지 {} · 게임/설정 활성 {} · 영역 {}x{} @ {},{}\r\n",
                 "표시 설정 {} · 설정 열림 {} · 패널 표시 {} · 경로 창 표시 {}\r\n",
                 "단축키 등록 F8 {} / F9 {} · 캡처 제외 실패 {}\r\n",
-                "최근 캡처 {} · 현재 상태 {} · 수동 경로 {}\r\n최근 활성 화면 {}\r\n복구 {}회 · 표시 오류 {}"),
+                "최근 캡처 {} · 현재 상태 {} · 수동 경로 {}\r\n최근 활성 화면 {}\r\n최근 Tab {} {} · 미니맵 최고 {:.2}\r\n복구 {}회 · 표시 오류 {}"),
                 env!("CARGO_PKG_VERSION"),version,ram,yes(dia4_overlay_lib::resources::light()),
                 GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),GetSystemMetrics(SM_CMONITORS),GetDpiForWindow(hwnd),
                 yes(w.found),yes(w.is_foreground && w.found),w.width,w.height,w.x,w.y,
                 yes(self.visible),yes(self.open),yes(IsWindowVisible(hwnd)!=0),yes(IsWindowVisible(self.layer)!=0),
                 yes(h.keys[0]),yes(h.keys[1]),yes(overlay::capture_warning()),capture,self.event.status,
                 self.manual.map(|i|self.atlas.routes[i].name.as_str()).unwrap_or("자동"),
-                h.active,h.repairs,h.fault.as_deref().unwrap_or("없음"))
+                h.active,h.last_tab,h.tab_time.map(|t|format!("({}초 전)",t.elapsed().as_secs())).unwrap_or_default(),h.hud_peak,h.repairs,h.fault.as_deref().unwrap_or("없음"))
         }
     }
 }

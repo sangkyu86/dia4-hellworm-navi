@@ -66,6 +66,10 @@ impl Template {
     }
 }
 
+pub fn preview(id: &str) -> Option<&'static [u8]> {
+    include!(concat!(env!("OUT_DIR"), "/previews.rs"))
+}
+
 static TEMPLATES: OnceLock<Vec<Template>> = OnceLock::new();
 
 pub fn templates() -> &'static [Template] {

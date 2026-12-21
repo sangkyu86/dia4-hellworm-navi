@@ -265,6 +265,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
     let mut last_override = None;
     let mut was_active = false;
     let mut black_count = 0u8;
+    let mut bars = (0u32,0u32);
     let mut checked_memory = long_ago;
     while !shared.stopping.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
@@ -295,6 +296,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         }
         if layout_changed || active != was_active || route_changed {
             black_count = 0;
+            bars = (0,0);
             if !win.found { shared.capture_status.store(0, Ordering::Relaxed); }
             selection.player = None;
             selection.candidates.clear();
@@ -307,7 +309,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             last_layers = long_ago;
         }
         // On ultrawide clients also remeasure letterboxing periodically.
-        let mut fast_rect = tracked_rect.take().filter(|_| i64::from(win.width) <= 2*i64::from(win.height)
+        let mut fast_rect = tracked_rect.take().filter(|_| (bars == (0,0) && i64::from(win.width) <= 2*i64::from(win.height) && 9*i64::from(win.width)>=16*i64::from(win.height))
             || last_full_capture.elapsed() < Duration::from_secs(2));
         let probe_due = last_probe.elapsed() >= HUD_RECHECK;
         let mut ev = AutoVisionEvent {
@@ -346,15 +348,16 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         if !crate::resources::light() { automatch::terrain_index::warm_up(); }
         // Probe Tab and loading transitions without an entire client readback.
         let capture = (|| {
-            let (w,h) = (win.width as u32,win.height as u32);
+            let (w,h) = (win.width as u32,win.height as u32-bars.0-bars.1);
+            let origin_y=win.y+bars.0 as i32;
             if let Some(rect) = fast_rect {
                 if !probe_due {
                     let (x,y,s) = crate::vision::center_square(crate::vision::pixel_rect(w,h,&rect));
-                    return capture_screen_roi(win.x+x as i32,win.y+y as i32,s as i32,s as i32);
+                    return capture_screen_roi(win.x+x as i32,origin_y+y as i32,s as i32,s as i32);
                 }
                 let probe = crate::vision::HudProbe::new(w,h,&rect);
                 let (x,y,pw,ph) = probe.bounds;
-                let img = capture_screen_roi(win.x+x as i32,win.y+y as i32,pw as i32,ph as i32)?;
+                let img = capture_screen_roi(win.x+x as i32,origin_y+y as i32,pw as i32,ph as i32)?;
                 last_probe = tick_start;
                 if let Some(patch) = probe.gameplay_patch(&img) { return Ok(patch); }
                 fast_rect = None;
@@ -364,6 +367,19 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             capture_screen_roi(win.x,win.y,win.width,win.height)
         })();
         let capture = capture.and_then(|frame| {
+            let frame = if fast_rect.is_none() {
+                let detected = crate::vision::horizontal_bars(&frame);
+                if detected != bars {
+                    bars = detected;
+                    mini = None;
+                    world.leave(false);
+                    map_open = false;
+                    last_marker_scan = long_ago;
+                    last_layers = long_ago;
+                    selection.terrain = None;
+                }
+                crate::vision::trim_bars(frame,bars)
+            } else { frame };
             if fast_rect.is_none() && black_client(&frame) {
                 black_count = black_count.saturating_add(1);
                 if black_count >= 3 {
@@ -395,7 +411,11 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                 continue;
             }
         };
-        let screen_aspect = win.width.max(1) as f32 / win.height.max(1) as f32;
+        // Project into the measured viewport. Keep the raw client for the
+        // final stale-window guard, including on negative monitor origins.
+        ev.window.y += bars.0 as i32;
+        ev.window.height -= (bars.0+bars.1) as i32;
+        let screen_aspect = win.width.max(1) as f32 / ev.window.height.max(1) as f32;
         let state = if fast_rect.is_some() { "in_game".into() } else { classify_from_image(&frame) };
         ev.screen_state = state.clone();
         if state == "in_game" && cfg.attach_to_diablo {
@@ -489,8 +509,13 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             mini = None;
             selection = TabSelection::default();
         } else if let Some(rect) = tracked_rect {
-            if mini.is_some() || !selection.hud_routes(pin).is_empty() {
-                let roi = crate::vision::pixel_rect(win.width as u32, win.height as u32, &rect);
+            if pin.is_none() && mini.as_ref().is_some_and(Session::needs_reacquisition) {
+                // A portal or an old Tab seed must not keep searching one region forever.
+                mini = None;
+                selection = TabSelection::default();
+            }
+            if cfg.visible || pin.is_some() || mini.as_ref().is_some_and(|s| !s.discovering()) {
+                let roi = crate::vision::pixel_rect(win.width as u32, ev.window.height as u32, &rect);
                 if tracker_roi != Some(roi) {
                     mini = None;
                     tracker_roi = Some(roi);
@@ -521,7 +546,11 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     // A change of tracking method is not a change in navigation state.
                     ev.status = "미니맵 경로 안내 중".into();
                 } else {
-                    ev.status = "고정 순환로에서 현재 위치 확인 중".into();
+                    ev.status = if tracker.discovering() {
+                        "미니맵 자동 탐색 중 · Tab으로 위치 확인"
+                    } else {
+                        "고정 순환로에서 현재 위치 확인 중"
+                    }.into();
                 }
             }
         } else {
@@ -542,6 +571,8 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             Duration::from_millis(33)
         } else if ev.minimap.is_some() {
             MINIMAP_TICK
+        } else if mini.as_ref().is_some_and(Session::discovering) {
+            Duration::from_millis(80)
         } else if mini.is_some() {
             Duration::from_millis(45)
         } else if ev.world_map.is_some() || ev.searching {

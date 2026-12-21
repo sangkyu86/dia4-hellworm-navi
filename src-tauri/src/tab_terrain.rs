@@ -4,6 +4,7 @@ use super::*;
 pub struct TabTerrain {
     pub route: usize,
     grid: Grid,
+    detail: OnceLock<Grid>,
     #[cfg(target_arch = "x86_64")]
     pyramid: [Grid; 2],
     map_view: (usize, f32, f32, f32),
@@ -52,6 +53,7 @@ impl TabTerrain {
             pyramid: [2, 4]
                 .map(|step| resample(grid.w, grid.h, &grid.v, grid.w / step, grid.h / step)),
             grid,
+            detail: OnceLock::new(),
         })
     }
 
@@ -292,6 +294,98 @@ impl TabTerrain {
         (pose.score >= 0.86).then_some(pose)
     }
 
+    // Recheck unresolved peaks at adjacent integer scales. A high-pass
+    // comparison separates lookalike silhouettes using fine terrain detail.
+    fn resolve(
+        &self,
+        hud: &RgbaImage,
+        peaks: &[MiniLock],
+        rival: Option<&MiniLock>,
+    ) -> Option<MiniLock> {
+        let (l, t, w, h) = self.rect;
+        if peaks.first()?.score < 0.60 {
+            return None;
+        }
+        let detail = self.detail.get_or_init(|| high_pass(&self.grid, 2));
+        let mut ranked = Vec::new();
+        let mut patches = HashMap::new();
+        for seed in peaks.iter().chain(rival).filter(|p| p.score >= 0.60) {
+            let base = (seed.span_x * w).round() as usize;
+            let delta = (base / 12).clamp(2, 5);
+            for size in base.saturating_sub(delta).max(10)..=base + delta {
+                if size >= self.grid.w.min(self.grid.h) {
+                    continue;
+                }
+                let (raw, patch) = patches.entry(size).or_insert_with(|| {
+                    let raw = masked_patch(hud, size, 0.18);
+                    let patch = high_pass(&raw, 2);
+                    (raw, patch)
+                });
+                let half = size as f32 * 0.5;
+                let x = (l + seed.cx * w - half).round() as i32;
+                let y = (t + seed.cy * h - half).round() as i32;
+                let Some((edge, _, u, v)) =
+                    slide_patch(detail, patch, (x - 3, x + 3), (y - 3, y + 3), 1, 1)
+                else {
+                    continue;
+                };
+                let Some((score, signed, _, _)) =
+                    slide_patch(&self.grid, raw, (u, u), (v, v), 1, 1)
+                else {
+                    continue;
+                };
+                if score >= 0.74 {
+                    ranked.push((
+                        (edge + score) * 0.5,
+                        edge,
+                        MiniLock {
+                            score,
+                            signed,
+                            cx: (u as f32 + half - l) / w,
+                            cy: (v as f32 + half - t) / h,
+                            span_x: size as f32 / w,
+                            ..seed.clone()
+                        },
+                    ));
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let &(quality, edge, ref best) = ranked.first()?;
+        if edge < 0.80 || best.score < 0.90 {
+            return None;
+        }
+        let other = ranked.iter().find(|(_, _, m)| {
+            (m.cx - best.cx).hypot((m.cy - best.cy) * h / w) > 0.35 * best.span_x
+        });
+        if other.is_some_and(|(s, _, _)| quality <= *s + 0.035) {
+            return None;
+        }
+        // At a newly resolved scale a second copy of the same terrain can
+        // have been absent from every coarse peak. Check it before locking.
+        let size = (best.span_x * w).round() as usize;
+        let half = size as f32 * 0.5;
+        let origin = (
+            (l + best.cx * w - half).round() as i32,
+            (t + best.cy * h - half).round() as i32,
+        );
+        let (raw, patch) = patches.get(&size)?;
+        if let Some(candidate) = self.scan_patch(raw, None, Some(origin)) {
+            let x = (l + candidate.cx * w - half).round() as i32;
+            let y = (t + candidate.cy * h - half).round() as i32;
+            if let Some((e, _, u, v)) =
+                slide_patch(detail, patch, (x - 2, x + 2), (y - 2, y + 2), 1, 1)
+            {
+                if let Some((s, _, _, _)) = slide_patch(&self.grid, raw, (u, u), (v, v), 1, 1) {
+                    if (e + s) * 0.5 + 0.035 >= quality {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(best.clone())
+    }
+
     pub fn locate(
         &self,
         hud: &RgbaImage,
@@ -344,7 +438,9 @@ impl TabTerrain {
         };
         peaks.sort_by(|a, b| b.score.total_cmp(&a.score));
         // Reconsider the scale only if a distant rival would invalidate the first peak.
-        let mut refined = self.verify(hud, peaks.first()?)?;
+        let Some(mut refined) = self.verify(hud, peaks.first()?) else {
+            return self.resolve(hud, &peaks, None);
+        };
         let conflicts = |p: &MiniLock| {
             (p.cx - refined.cx).hypot((p.cy - refined.cy) * self.rect.3 / self.rect.2)
                 > 0.35 * refined.span_x
@@ -362,7 +458,7 @@ impl TabTerrain {
             }
         }
         if refined.score < 0.76 {
-            return None;
+            return self.resolve(hud, &peaks, None);
         }
         let (l, t, w, h) = self.rect;
         let sz = (refined.span_x * w).round() as usize;
@@ -377,7 +473,11 @@ impl TabTerrain {
                     .verify(hud, p)
                     .is_some_and(|other| other.score + 0.035 >= refined.score)
         });
-        (!ambiguous).then_some(refined)
+        if ambiguous {
+            self.resolve(hud, &peaks, rival.as_ref())
+        } else {
+            Some(refined)
+        }
     }
 }
 

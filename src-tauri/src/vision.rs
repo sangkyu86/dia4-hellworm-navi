@@ -78,6 +78,40 @@ pub fn minimap_rect_from_frame(frame: &RgbaImage) -> NormRect {
     rect
 }
 
+/// Measure both edges independently. Require a symmetric pair of near-black
+/// bands and a sustained transition into visible pixels on both sides.
+pub(crate) fn horizontal_bars(frame: &RgbaImage) -> (u32,u32) {
+    let (w,h)=frame.dimensions();
+    if w<400 || h<306 {return (0,0);}
+    let lit = |y| (1..32).filter(|i| {
+        let p=frame.get_pixel(w*i/32,y);
+        p[0].max(p[1]).max(p[2])>8
+    }).count();
+    let depth = |bottom:bool| {
+        let row=|d| if bottom {h-1-d} else {d};
+        let limit=((h-300)/2).min(h/3);
+        let d=(0..=limit).find(|&d|lit(row(d))>1)?;
+        if d<3 || (1..=6).filter(|i|lit(row(d+i))>=6).count()<4 {return None;}
+        Some(d)
+    };
+    match (depth(false),depth(true)) {
+        (Some(a),Some(b)) if a.abs_diff(b)<=2 => (a,b),
+        _ => (0,0),
+    }
+}
+
+/// Drop whole rows in place, keeping a single capture allocation.
+pub(crate) fn trim_bars(frame:RgbaImage,(top,bottom):(u32,u32))->RgbaImage {
+    if top+bottom==0 {return frame;}
+    let (w,h)=frame.dimensions();
+    let stride=w as usize*4;
+    let mut pixels=frame.into_raw();
+    let height=h-top-bottom;
+    pixels.copy_within(top as usize*stride..(h-bottom) as usize*stride,0);
+    pixels.truncate(height as usize*stride);
+    RgbaImage::from_raw(w,height,pixels).expect("whole capture rows")
+}
+
 /// Classify the current Diablo IV frame from an already-captured client image:
 /// - "world_map": full-screen map (HUD health globe hidden, map-like muted tones dominate)
 /// - "in_game":   regular gameplay HUD
@@ -92,7 +126,11 @@ pub fn classify_from_image(img: &RgbaImage) -> String {
     // heights left of the header centre, including on a red Helltide map.
     // Red enemies and fire effects can fill the selected-tab area during combat.
     // The Tab menu also has evenly spaced pale labels on its dark header.
-    if red_tab(img, tab_rect(img.width(),img.height())) && has_map_header(img) {
+    let red = red_coverage(img, tab_rect(img.width(),img.height()));
+    // At 720p a few rows of antialiased text can occupy a large fraction of
+    // the button. Require an extra navigation label for borderline samples.
+    if (red > 1./3. && map_labels(img) >= 4)
+        || (h <= 800. && red > 0.20 && red <= 1./3. && map_labels(img) >= 5) {
         return "world_map".into();
     }
 
@@ -115,7 +153,7 @@ fn tab_rect(w: u32, h: u32) -> (u32,u32,u32,u32) {
     pixel_rect(w,h,&NormRect { x:0.5-0.17*aspect, y:0.023, width:0.06*aspect, height:0.030 })
 }
 
-fn red_tab(img: &RgbaImage, (x,y,w,h): (u32,u32,u32,u32)) -> bool {
+fn red_coverage(img: &RgbaImage, (x,y,w,h): (u32,u32,u32,u32)) -> f32 {
     let mut red = 0;
     for row in y..y+h {
         for col in x..x+w {
@@ -123,7 +161,7 @@ fn red_tab(img: &RgbaImage, (x,y,w,h): (u32,u32,u32,u32)) -> bool {
             red += u32::from(r > 55 && r/2 > g && r/2 > b);
         }
     }
-    red*3 > w*h
+    red as f32 / (w*h).max(1) as f32
 }
 
 // One BitBlt includes the HUD, selected Tab control, and two rows of the
@@ -150,7 +188,8 @@ impl HudProbe {
         let (w,h) = self.client;
         let (x,y,_,_) = self.bounds;
         let (tx,ty,tw,th) = tab_rect(w,h);
-        if w < 400 || h < 300 || red_tab(img,(tx-x,ty-y,tw,th)) { return None; }
+        let threshold = if h <= 800 { 0.20 } else { 1./3. };
+        if w < 400 || h < 300 || red_coverage(img,(tx-x,ty-y,tw,th)) > threshold { return None; }
         let mut visible = 0;
         for row in 0..2 {
             for col in 0..8 {
@@ -163,7 +202,7 @@ impl HudProbe {
     }
 }
 
-fn has_map_header(img: &RgbaImage) -> bool {
+fn map_labels(img: &RgbaImage) -> usize {
     let (w,h) = (img.width() as f32,img.height() as f32);
     let mut labels = 0;
     for offset in [-0.355, -0.25, -0.04, 0.068, 0.163, 0.26, 0.35] {
@@ -182,7 +221,7 @@ fn has_map_header(img: &RgbaImage) -> bool {
         }
         if ink >= 3 && ink*40 >= total && dark*2 > total { labels += 1; }
     }
-    labels >= 4
+    labels
 }
 
 #[cfg(test)]
@@ -192,7 +231,7 @@ mod screen_tests {
 
     #[test]
     fn probe_returns_the_same_hud_or_defers_to_full_classification() {
-        for (w,h) in [(1727,936),(1200,900),(2560,1080)] {
+        for (w,h) in [(1280,720),(1727,936),(1200,900),(2560,1080)] {
             let rect = compute_d4_minimap_rect(w as i32,h as i32);
             let probe = HudProbe::new(w,h,&rect);
             let (x,y,pw,ph) = probe.bounds;
@@ -211,6 +250,35 @@ mod screen_tests {
             for j in ty..ty+th { for i in tx..tx+tw { frame.put_pixel(i,j,Rgba([144,30,20,255])); } }
             assert!(read(&frame).is_none());
         }
+    }
+
+    #[test]
+    fn letterbox_preserves_tab_and_hud_coordinates() {
+        let mut game=RgbaImage::from_pixel(1280,720,Rgba([28,25,24,255]));
+        let (x,y,w,h)=tab_rect(1280,720);
+        for j in y..y+h { for i in x..x+w {game.put_pixel(i,j,Rgba([140,24,16,255]));} }
+        for x in [384,460,757,827,892] {
+            for j in 16..27 {for i in x-10..x+10 {game.put_pixel(i,j,Rgba([151,145,136,255]));}}
+        }
+        assert_eq!(classify_from_image(&game),"world_map");
+        for j in y+h/4..y+h {for i in x..x+w {game.put_pixel(i,j,Rgba([28,25,24,255]));}}
+        assert_eq!(classify_from_image(&game),"world_map");
+        let probe=HudProbe::new(1280,720,&compute_d4_minimap_rect(1280,720));
+        let (px,py,pw,ph)=probe.bounds;
+        assert!(probe.gameplay_patch(&image::imageops::crop_imm(&game,px,py,pw,ph).to_image()).is_none());
+        for (top,bottom) in [(0,0),(12,13),(120,120),(250,249)] {
+            let mut window=RgbaImage::new(1280,720+top+bottom);
+            image::imageops::replace(&mut window,&game,0,top as i64);
+            let bars=horizontal_bars(&window);
+            assert_eq!(bars,(top,bottom));
+            let view=trim_bars(window,bars);
+            assert_eq!(view,game);
+            assert_eq!(classify_from_image(&view),"world_map");
+        }
+        let mut window=RgbaImage::new(1280,960);
+        assert_eq!(horizontal_bars(&window),(0,0));
+        image::imageops::replace(&mut window,&game,0,0);
+        assert_eq!(horizontal_bars(&window),(0,0));
     }
 
     #[test]

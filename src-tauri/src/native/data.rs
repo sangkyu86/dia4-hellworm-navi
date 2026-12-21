@@ -127,6 +127,4 @@ impl Options {
     }
 }
 
-pub fn preview(id: &str) -> Option<&'static [u8]> {
-    include!(concat!(env!("OUT_DIR"), "/previews.rs"))
-}
+pub use dia4_overlay_lib::automatch::preview;

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
+#[path = "minimap_discovery.rs"]
+mod discovery;
 #[path = "minimap_landmarks.rs"]
 mod landmarks;
 use landmarks::Landmarks;
@@ -191,6 +193,16 @@ impl Corrections {
                 let mut active = 0;
                 while let Ok(job) = recv.recv() {
                     if job.generation != current.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    // Empty route sets are explicit discovery jobs. Never seed
+                    // landmarks or the route tracker from an unconfirmed guess.
+                    if job.routes.is_empty() {
+                        let stale = || current.load(Ordering::Acquire) != job.generation;
+                        let pose = discovery::find(&job.frame, stale);
+                        if !stale() {
+                            let _ = job.reply.send(pose.map(|p| (p, job.captured, false)));
+                        }
                         continue;
                     }
                     if active != job.generation {
@@ -411,6 +423,8 @@ pub struct Session {
     reference: Option<(Grid, Instant)>,
     signature: Option<[u8; 100]>,
     last_change: Instant,
+    scan_signature: Option<[u8; 100]>,
+    last_fix: Instant,
 }
 
 impl Drop for Session {
@@ -442,12 +456,91 @@ impl Session {
             reference: None,
             signature: None,
             last_change: Instant::now(),
+            scan_signature: None,
+            last_fix: Instant::now(),
         }
     }
 
     pub fn with_tab_terrain(mut self, terrain: Option<Arc<tab_terrain::TabTerrain>>) -> Self {
         self.tab = terrain;
         self
+    }
+
+    pub fn discovering(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    pub fn needs_reacquisition(&self) -> bool {
+        !self.discovering()
+            && self.pose.is_none()
+            && self.last_fix.elapsed() >= Duration::from_millis(1800)
+    }
+
+    fn discover(
+        &mut self,
+        frame: &RgbaImage,
+        service: &Corrections,
+    ) -> Option<(MiniLock, MiniSource)> {
+        if let Some(receiver) = &self.pending {
+            let reply = receiver.try_recv();
+            if matches!(reply, Err(mpsc::TryRecvError::Empty)) {
+                return None;
+            }
+            self.pending = None;
+            if let Ok(Some((candidate, when, _))) = reply {
+                if when.elapsed() < Duration::from_secs(2) {
+                    // This is a fresh capture, not another pass on the job frame.
+                    if let Some(lock) = discovery::confirm(frame, &candidate) {
+                        let now = Instant::now();
+                        self.routes.push(lock.route_idx);
+                        self.signature = Some(terrain_signature(frame, 0, 0));
+                        self.reference =
+                            Some((high_pass(&minimap_patch(frame, MOTION_GRID), 4), now));
+                        self.last_fix = now;
+                        self.last_change = now;
+                        self.submitted = None;
+                        self.pose = Some((lock.clone(), now));
+                        return Some((lock, MiniSource::Absolute));
+                    }
+                }
+            }
+        }
+        let interval = if crate::resources::light() { 1500 } else { 450 };
+        if self
+            .submitted
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(interval))
+        {
+            return None;
+        }
+        let sig = terrain_signature(frame, 0, 0);
+        if self
+            .scan_signature
+            .as_ref()
+            .is_some_and(|old| same_terrain(old, &sig))
+            && self
+                .submitted
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
+        {
+            return None;
+        }
+        let (reply, receiver) = mpsc::channel();
+        let now = Instant::now();
+        let job = Request {
+            generation: self.id,
+            routes: Vec::new(),
+            seed: None,
+            predicted: None,
+            tab: None,
+            frame: frame.clone(),
+            captured: now,
+            reply,
+        };
+        if service.send.try_send(job).is_ok() {
+            self.pending = Some(receiver);
+            self.scan_signature = Some(sig);
+            self.submitted = Some(now);
+        }
+        None
     }
 
     pub fn stationary(&self) -> bool {
@@ -461,6 +554,9 @@ impl Session {
         frame: &RgbaImage,
         service: &Corrections,
     ) -> Option<(MiniLock, MiniSource)> {
+        if self.discovering() {
+            return self.discover(frame, service);
+        }
         let now = Instant::now();
         let signature = terrain_signature(frame, 0, 0);
         let same = self
@@ -618,6 +714,7 @@ impl Session {
                             && self.pose.as_ref().is_some_and(|(p, _)| {
                                 (p.cx, p.cy, p.span_x) == (lock.cx, lock.cy, lock.span_x)
                             });
+                        self.last_fix = now;
                         self.routes = vec![lock.route_idx];
                         self.pose = Some((lock, now));
                         if !keep_reference {
@@ -688,6 +785,232 @@ mod tests {
         let [x, y, w, h] = t.bounds;
         let global = (x + p.cx * w, y + p.cy * h);
         (p, im, global)
+    }
+
+    #[test]
+    #[ignore = "full 255-view global HUD acquisition sweep"]
+    fn global_sweep() {
+        let mut hits = 0;
+        let mut wrong = 0;
+        let mut by_size = [0; 5];
+        let mut times = Vec::new();
+        for (idx, t) in templates()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != OVERVIEW_ID)
+        {
+            let map = image::open(format!(
+                "{}/resources/previews/{}.webp",
+                env!("CARGO_MANIFEST_DIR"),
+                t.id
+            ))
+            .unwrap()
+            .into_rgba8();
+            for (x, y) in [(0.3, 0.45), (0.48, 0.58), (0.7, 0.4)] {
+                for frac in [0.056, 0.078, 0.13, 0.19, 0.24] {
+                    let size = (map.width() as f32 * frac) as u32;
+                    let crop = image::imageops::crop_imm(
+                        &map,
+                        (x * map.width() as f32) as u32 - size / 2,
+                        (y * map.height() as f32) as u32 - size / 2,
+                        size,
+                        size,
+                    );
+                    let mut hud = image::imageops::resize(
+                        &*crop,
+                        144,
+                        144,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    for (u, v, p) in hud.enumerate_pixels_mut() {
+                        if (u as f32 - 72.).hypot(v as f32 - 72.) < 11. {
+                            *p = image::Rgba([254; 4]);
+                        }
+                    }
+                    let start = Instant::now();
+                    let result =
+                        discovery::find(&hud, || false).and_then(|m| discovery::confirm(&hud, &m));
+                    times.push(start.elapsed().as_secs_f32() * 1000.);
+                    if result.is_none() {
+                        eprintln!("miss {idx} {x} {y} {frac}");
+                    }
+                    if let Some(m) = result {
+                        let (u, v, s, _) = m.view_on_route(idx);
+                        if (u - x).hypot((v - y) / t.aspect) / frac < 0.15
+                            && (s / frac - 1.).abs() < 0.2
+                        {
+                            by_size[(times.len() - 1) % 5] += 1;
+                            hits += 1;
+                        } else {
+                            wrong += 1;
+                            eprintln!("wrong {} {} {} {} {:?}", t.id, x, y, frac, m);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("first search {} ms", times[0]);
+        times.sort_by(f32::total_cmp);
+        eprintln!(
+            "global hits {hits}/{} wrong {wrong} median {} ms p90 {} ms",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 9 / 10]
+        );
+        eprintln!("by size {by_size:?}");
+        assert_eq!(wrong, 0);
+        assert_eq!(times.len(), 255);
+        assert_eq!(hits, times.len());
+    }
+
+    #[test]
+    #[ignore = "additional HUD positions, brightness, occlusion and decoys"]
+    fn global_variants() {
+        let mut hits = 0;
+        let mut total = 0;
+        for (idx, t) in templates()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != OVERVIEW_ID)
+        {
+            let map = image::load_from_memory(preview(&t.id).unwrap())
+                .unwrap()
+                .into_rgba8();
+            for (x, y, frac) in [
+                (0.34, 0.32, 0.072),
+                (0.56, 0.69, 0.157),
+                (0.68, 0.54, 0.214),
+            ] {
+                let size = (map.width() as f32 * frac) as u32;
+                let crop = image::imageops::crop_imm(
+                    &map,
+                    (map.width() as f32 * x) as u32 - size / 2,
+                    (map.height() as f32 * y) as u32 - size / 2,
+                    size,
+                    size,
+                );
+                let mut hud = image::imageops::resize(
+                    &*crop,
+                    180,
+                    180,
+                    image::imageops::FilterType::Triangle,
+                );
+                for (u, v, p) in hud.enumerate_pixels_mut() {
+                    for channel in &mut p.0[..3] {
+                        *channel = (*channel as f32 * 0.78 + 14.) as u8;
+                    }
+                    if (u as f32 - 90.).hypot(v as f32 - 90.) < 13.
+                        || (u as f32 - 58.).hypot(v as f32 - 54.) < 6.
+                    {
+                        *p = image::Rgba([255, 210, 38, 255]);
+                    }
+                }
+                total += 1;
+                if let Some(m) =
+                    discovery::find(&hud, || false).and_then(|p| discovery::confirm(&hud, &p))
+                {
+                    let (u, v, s, _) = m.view_on_route(idx);
+                    assert!(
+                        (u - x).hypot((v - y) / t.aspect) / frac < 0.15
+                            && (s / frac - 1.).abs() < 0.2,
+                        "wrong {} {x} {y} {m:?}",
+                        t.id
+                    );
+                    hits += 1;
+                }
+            }
+        }
+        eprintln!("variants {hits}/{total}");
+        assert_eq!(hits, total);
+    }
+
+    #[test]
+    fn unrelated_images_are_not_regions() {
+        for kind in 0..4 {
+            let hud = RgbaImage::from_fn(144, 144, |x, y| {
+                let shade = match kind {
+                    0 => 30 + x,
+                    1 => {
+                        if (x / 12 + y / 12) % 2 == 0 {
+                            40
+                        } else {
+                            100
+                        }
+                    }
+                    2 => {
+                        if x.abs_diff(y) < 9 {
+                            180
+                        } else {
+                            40
+                        }
+                    }
+                    _ => (x + y * 144).wrapping_mul(2654435761) >> 24,
+                } as u8;
+                image::Rgba([shade, shade, shade, 255])
+            });
+            assert!(discovery::find(&hud, || false).is_none(), "decoy {kind}");
+        }
+    }
+
+    #[test]
+    fn global_hud_without_tab() {
+        let mut hits = 0;
+        for (idx, t) in templates()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != OVERVIEW_ID)
+        {
+            let (cx, cy) = t.path[0];
+            let (p, frame, _) = sample_at(idx, cx, cy);
+            let frame =
+                image::imageops::resize(&frame, 144, 144, image::imageops::FilterType::Triangle);
+            let start = Instant::now();
+            let got = discovery::find(&frame, || false);
+            eprintln!(
+                "{} {:?} {:?}",
+                t.id,
+                start.elapsed(),
+                got.as_ref().map(|m| (m.route_idx, m.score))
+            );
+            if let Some(m) = got {
+                let (x, y, _, _) = m.view_on_route(idx);
+                assert!(
+                    ((x - cx) / p.span_x).hypot((y - cy) / p.span_y()) < 0.15,
+                    "{}",
+                    t.id
+                );
+                assert!(discovery::confirm(&frame, &m).is_some());
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 17);
+    }
+
+    #[test]
+    fn discovery_rejects_menu_and_stale_jobs_and_locks_one_route() {
+        let service = Corrections::new(None);
+        let mut s = Session::new(&service, vec![], None);
+        let blank = RgbaImage::from_pixel(144, 144, image::Rgba([46, 46, 46, 255]));
+        let idx = route_index("nahantu-kurast").unwrap();
+        let (x, y) = templates()[idx].path[0];
+        let (pose, frame, _) = sample_at(idx, x, y);
+        assert!(discovery::find(&blank, || false).is_none());
+        assert!(discovery::find(&frame, || true).is_none());
+        assert!(discovery::confirm(&blank, &pose).is_none());
+        assert!(s.locate(&frame, &service).is_none());
+        let start = Instant::now();
+        loop {
+            if let Some((lock, _)) = s.locate(&frame, &service) {
+                assert_eq!(lock.route_idx, idx);
+                assert_eq!(s.routes, vec![idx]);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.pose = None;
+        s.last_fix = Instant::now() - Duration::from_secs(3);
+        assert!(s.needs_reacquisition());
     }
 
     #[test]

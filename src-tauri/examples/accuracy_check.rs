@@ -111,6 +111,9 @@ fn main() {
                 };
                 let eb = b.as_ref().map(|p| err(p.cx, p.cy, p.span_x));
                 let good = eb.is_some_and(|(e, f)| e < 0.15 && f < 0.2);
+                if b.is_none() {
+                    eprintln!("miss {name} {x} {y} {frac}");
+                }
                 if b.is_some() {
                     assert!(good, "incorrect minimap match {name} {x} {y} {frac}");
                     hits += 1;
@@ -124,6 +127,8 @@ fn main() {
         world.len(),
         mini.len()
     );
+    assert_eq!(mini.len(), 255);
+    assert_eq!(hits, mini.len(), "every Tab-assisted HUD view must match");
     for (label, mut times) in [("world", world), ("minimap", mini)] {
         times.sort_by(f32::total_cmp);
         let n = times.len();
@@ -133,5 +138,4 @@ fn main() {
             times[9 * n / 10]
         );
     }
-    assert!(hits >= 246);
 }
