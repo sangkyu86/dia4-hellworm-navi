@@ -34,6 +34,10 @@ pub(crate) fn reduce_load() {
 pub fn light() -> bool {
     static LOW: OnceLock<bool> = OnceLock::new();
     *LOW.get_or_init(|| {
+        #[cfg(windows)]
+        if crate::compatibility::manual() {
+            return true;
+        }
         check_memory();
         let old_cpu = {
             #[cfg(target_arch = "x86_64")]

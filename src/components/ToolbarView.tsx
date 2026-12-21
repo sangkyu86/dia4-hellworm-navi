@@ -9,6 +9,7 @@ export interface ToolbarState {
   routes: { value: string; name: string }[];
   overview: boolean;
   showExtra: boolean;
+  compatibility?: boolean;
 }
 
 type ToolbarProps = ToolbarState & {
@@ -16,12 +17,13 @@ type ToolbarProps = ToolbarState & {
   onRoute(value: string): void;
   onMode(overview: boolean): void;
   onExtra(visible: boolean): void;
+  onCompatibility?(enabled: boolean): void;
   onExit(): void;
   confirmRequest?: number;
 };
 
 export function ToolbarView({ routeName, status, isLocked, pickers, choice, routes,
-  overview, showExtra, onExtra, onClose, onRoute, onMode, onExit, confirmRequest = 0 }: ToolbarProps) {
+  overview, showExtra, onExtra, compatibility, onCompatibility, onClose, onRoute, onMode, onExit, confirmRequest = 0 }: ToolbarProps) {
   const exitDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (confirmRequest && !exitDialog.current?.open) exitDialog.current?.showModal();
@@ -56,6 +58,10 @@ export function ToolbarView({ routeName, status, isLocked, pickers, choice, rout
               <input type="checkbox" className="accent-teal-400" checked={showExtra} onChange={e => onExtra(e.target.checked)} />
               경로 외 지옥벌레 표시
             </label>
+            {onCompatibility && <label className="ml-4 flex cursor-pointer items-center gap-2" title="내장 메뉴와 CPU 경량 모드 사용. 화면 녹화에 오버레이가 표시될 수 있습니다.">
+              <input type="checkbox" className="accent-amber-400" checked={!!compatibility} onChange={e => onCompatibility(e.target.checked)} />
+              호환성 모드 (재시작 후 적용)
+            </label>}
             <button type="button" aria-haspopup="dialog" onClick={() => exitDialog.current?.showModal()} className="ml-auto rounded px-2 py-1 text-red-300 hover:bg-slate-800">
               프로그램 종료
             </button>

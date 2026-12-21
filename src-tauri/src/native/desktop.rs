@@ -6,11 +6,7 @@ use std::{
     ptr::{null, null_mut},
     rc::Rc,
 };
-use windows_sys::Win32::{
-    Foundation::*,
-    Graphics::Gdi::*,
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
-};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 const CLASS: &str = "Dia4DesktopMap";
 
@@ -89,12 +85,11 @@ unsafe fn work_area(hwnd: HWND) -> RECT {
 
 unsafe fn trim(hwnd: HWND, header: i32) -> (i32, i32) {
     let mut r: RECT = mem::zeroed();
-    windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
+    super::dpi::adjust(
         &mut r,
         WS_OVERLAPPEDWINDOW,
-        0,
         WS_EX_APPWINDOW,
-        GetDpiForWindow(hwnd).max(96),
+        super::dpi::window(hwnd),
     );
     (r.right - r.left, r.bottom - r.top + header)
 }
@@ -125,7 +120,7 @@ impl Desktop {
             if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let scale = GetDpiForWindow(hwnd).max(96) as i32;
+            let scale = super::dpi::window(hwnd) as i32;
             let (aw, ah) = (area.right - area.left, area.bottom - area.top);
             let w = (aw * 4 / 5).min(1080 * scale / 96);
             let h = (ah * 4 / 5).min(720 * scale / 96);
@@ -349,6 +344,7 @@ mod tests {
                 opts: Options {
                     sanctuary: false,
                     hide_extra: false,
+                    compatibility: false,
                 },
                 renderer: Renderer::default(),
                 layer,
@@ -430,7 +426,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 work.right - work.left - tw,
                 work.bottom - work.top - th,
             );
-            let min = (560 * GetDpiForWindow(hwnd).max(96) as i32 / 96).min(mw);
+            let min = (560 * super::dpi::window(hwnd) as i32 / 96).min(mw);
             info.ptMinTrackSize = POINT {
                 x: min + tw,
                 y: (min as f32 / aspect).round() as i32 + th,

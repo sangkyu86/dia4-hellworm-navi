@@ -685,6 +685,14 @@ fn world_jobs<T: Sync, R: Send>(items: &[T], cancel: &AtomicBool,
     })
 }
 
+// A recent HUD fix narrows only the first indexed lookup. Require strong
+// screen evidence before skipping the multi-region comparison.
+pub(crate) fn world_from_hud(frame: &RgbaImage, route: usize, cancel: &AtomicBool) -> Option<WorldSearchResult> {
+    if cancel.load(Ordering::Relaxed) || templates()[route].id == OVERVIEW_ID { return None; }
+    terrain_index::locate(frame, &fine_world_grid(frame), &[route], 0, cancel)
+        .filter(|r| r.best.score >= 0.70 && r.best.score - r.runner_up >= 0.10)
+}
+
 /// Exhaustive multi-scale search over the candidate routes, then fine refinement.
 pub fn search_world(screen_img: &RgbaImage, candidates: &[usize], polarity: i8) -> Option<WorldSearchResult> {
     search_world_cancellable(screen_img, candidates, polarity, &AtomicBool::new(false))

@@ -184,10 +184,22 @@ struct TabSelection {
     automatic: Option<usize>,
     player: Option<((f32, f32), Instant)>,
     verified_tab: Option<Instant>,
+    hud: Option<(usize, Instant)>,
     terrain: Option<Arc<automatch::tab_terrain::TabTerrain>>,
 }
 
 impl TabSelection {
+    fn recent_hud(&self, now: Instant) -> Option<usize> {
+        self.hud.filter(|(_, t)| now.duration_since(*t) < Duration::from_secs(2)).map(|(i, _)| i)
+    }
+
+    fn open_map(&mut self, now: Instant) {
+        // Carry route identity only. Zoom, pan and the player marker must
+        // come from this Tab frame, never from a stale HUD transform.
+        let automatic = self.recent_hud(now);
+        *self = Self { automatic, ..Self::default() };
+    }
+
     fn observe(&mut self, route: usize, preferred: Option<usize>, point: Option<(f32, f32)>, now: Instant) {
         self.verified_tab = Some(now);
         if let Some(point) = point {
@@ -195,6 +207,7 @@ impl TabSelection {
             self.candidates = routes_at(point);
             self.automatic = match self.candidates.as_slice() {
                 [only] => Some(*only),
+                routes if self.automatic.is_some_and(|id| routes.contains(&id)) => self.automatic,
                 routes if routes.contains(&route) => Some(route),
                 routes => preferred.filter(|id| routes.contains(id)),
             };
@@ -298,6 +311,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             black_count = 0;
             bars = (0,0);
             if !win.found { shared.capture_status.store(0, Ordering::Relaxed); }
+            selection.hud = None;
             selection.player = None;
             selection.candidates.clear();
             selection.verified_tab = None;
@@ -445,7 +459,8 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             ev.status = "던전 · 미니맵 경로 숨김".into();
         } else if state == "world_map" {
             mini = None;
-            let lock = world.locate(&frame, &candidate_routes(&cfg)).cloned();
+            let hud = selection.recent_hud(tick_start);
+            let lock = world.locate_with_hud(&frame, &candidate_routes(&cfg), hud).cloned();
             ev.best_world_score = world.score;
             ev.searching = world.searching();
             ev.ocr_text = world.text.clone();
@@ -464,7 +479,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     // end before a new map is identified. Keep the HUD choice
                     // until a verified replacement is available.
                     if !map_open {
-                        selection = TabSelection::default();
+                        selection.open_map(tick_start);
                         map_open = true;
                     }
                     let marker_scan_due = last_marker_scan.elapsed() >= Duration::from_millis(250);
@@ -499,6 +514,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             }
         } else {
             last_marker_scan = long_ago;
+            if state != "in_game" { selection.hud = None; }
             selection.leave_tab(state == "in_game", Instant::now());
             world.leave(state == "in_game" && !dungeon.hidden);
             ev.status = if state == "in_game" { "Tab 지도 대기" } else { "로딩/메뉴 화면" }.into();
@@ -532,7 +548,10 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                     Session::new(&corrections, selection.hud_routes(pin), selection.player)
                         .with_tab_terrain(selection.terrain.clone())
                 });
-                if let Some((m, _)) = tracker.locate(patch, &corrections) {
+                if let Some((m, source)) = tracker.locate(patch, &corrections) {
+                    if !matches!(source, automatch::MiniSource::Held) {
+                        selection.hud = Some((m.route_idx, tick_start));
+                    }
                     let idx = pin.unwrap_or(m.route_idx);
                     let (cx, cy, sx, sy) = m.view_on_route(idx);
                     if pin.is_none() { selection.automatic = Some(idx); }
@@ -654,6 +673,25 @@ mod dungeon_tests {
         tab.observe(region, None, Some((-1., -1.)), now);
         tab.observe(region, None, None, now);
         assert!(tab.hud_routes(None).is_empty());
+    }
+
+    #[test]
+    fn recent_hud_persists_on_tab_until_a_different_region_is_verified() {
+        let now = Instant::now();
+        let east = automatch::route_index("skovos-east").unwrap();
+        let west = automatch::route_index("skovos-west").unwrap();
+        let overview = automatch::route_index(automatch::OVERVIEW_ID).unwrap();
+        let mut tab = TabSelection { hud: Some((west, now)), ..Default::default() };
+        tab.open_map(now);
+        tab.observe(overview, Some(east), None, now);
+        assert_eq!(tab.automatic, Some(west));
+        tab.observe(east, Some(east), Some((0.14524767, 0.8014047)), now);
+        assert_eq!(tab.automatic, Some(west));
+        tab.observe(east, None, Some((-1., -1.)), now);
+        assert_eq!(tab.automatic, None);
+        tab.hud = Some((east, now));
+        tab.open_map(now + Duration::from_secs(3));
+        assert_eq!(tab.automatic, None);
     }
 
     #[test]

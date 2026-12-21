@@ -5,8 +5,13 @@ mod native;
 
 #[cfg(windows)]
 fn main() {
-    if let Err(e) = native::run() {
-        native::error(&e.to_string());
+    let check = std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--check-windows");
+    if let Err(e) = native::run(check) {
+        if !check {
+            native::error(&e.to_string());
+        }
         std::process::exit(1);
     }
 }

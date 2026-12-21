@@ -31,6 +31,7 @@ function DesktopPanel() {
   }, []);
   return state && <ToolbarView key={state.epoch} {...state}
     onClose={() => send('close')} onRoute={value => send('route', value)}
+    onCompatibility={enabled => send('compatibility', enabled ? '1' : '0')}
     onExtra={show => send('extra', show ? '1' : '0')}
     onMode={all => send('mode', all ? '1' : '0')} onExit={() => send('exit')} />;
 }

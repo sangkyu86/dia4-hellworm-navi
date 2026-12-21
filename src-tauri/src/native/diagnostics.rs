@@ -1,10 +1,7 @@
 use super::*;
 use std::time::Instant;
-use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-use windows_sys::Win32::{
-    System::{DataExchange::*, Memory::*, SystemInformation::*},
-    UI::HiDpi::GetDpiForWindow,
-};
+
+use windows_sys::Win32::System::{DataExchange::*, Memory::*, SystemInformation::*};
 
 pub(super) struct Health {
     pub keys: [bool; 2],
@@ -103,16 +100,7 @@ impl Interface {
         let w = &self.event.window;
         let h = &self.health;
         unsafe {
-            let mut os: OSVERSIONINFOW = mem::zeroed();
-            os.dwOSVersionInfoSize = mem::size_of_val(&os) as u32;
-            let version = if RtlGetVersion(&mut os) == 0 {
-                format!(
-                    "{}.{}.{} x64",
-                    os.dwMajorVersion, os.dwMinorVersion, os.dwBuildNumber
-                )
-            } else {
-                "확인 실패".into()
-            };
+            let version = compatibility::version(compatibility::build());
             let mut m: MEMORYSTATUSEX = mem::zeroed();
             m.dwLength = mem::size_of_val(&m) as u32;
             let ram = if GlobalMemoryStatusEx(&mut m) != 0 {
@@ -129,13 +117,15 @@ impl Interface {
             };
             format!(concat!(
                 "Dia4 Hellworm Overlay v{}\r\nWindows {} · RAM 가용/전체 {} · 경량 {}\r\n",
+                "호환성 모드 현재 {} / 다음 실행 {} · 캡처 제외 요청 {} · 시작 캡처 {}\r\n",
                 "주 화면 {}x{} · 모니터 {}개 · 설정 창 DPI {}\r\n",
                 "게임 감지 {} · 게임/설정 활성 {} · 영역 {}x{} @ {},{}\r\n",
                 "표시 설정 {} · 설정 열림 {} · 패널 표시 {} · 경로 창 표시 {}\r\n",
                 "단축키 등록 F8 {} / F9 {} · 캡처 제외 실패 {}\r\n",
                 "최근 캡처 {} · 현재 상태 {} · 수동 경로 {}\r\n최근 활성 화면 {}\r\n최근 Tab {} {} · 미니맵 최고 {:.2}\r\n복구 {}회 · 표시 오류 {}"),
                 env!("CARGO_PKG_VERSION"),version,ram,yes(dia4_overlay_lib::resources::light()),
-                GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),GetSystemMetrics(SM_CMONITORS),GetDpiForWindow(hwnd),
+                yes(compatibility::manual()),yes(self.opts.compatibility),yes(compatibility::use_exclusion()),startup::capture_status(),
+                GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),GetSystemMetrics(SM_CMONITORS),dpi::window(hwnd),
                 yes(w.found),yes(w.is_foreground && w.found),w.width,w.height,w.x,w.y,
                 yes(self.visible),yes(self.open),yes(IsWindowVisible(hwnd)!=0),yes(IsWindowVisible(self.layer)!=0),
                 yes(h.keys[0]),yes(h.keys[1]),yes(overlay::capture_warning()),capture,self.event.status,

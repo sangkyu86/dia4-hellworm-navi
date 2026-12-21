@@ -128,6 +128,9 @@ mod win_impl {
                     .map_err(|e| format!("SetWindowPos: {e}"))
                 },
                 || {
+                    if !crate::compatibility::use_exclusion() {
+                        return Ok(());
+                    }
                     let affinity = if exclude_from_capture {
                         WDA_EXCLUDEFROMCAPTURE
                     } else {

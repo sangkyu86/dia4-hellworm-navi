@@ -91,6 +91,8 @@ pub struct Options {
     pub sanctuary: bool,
     #[serde(default)]
     pub hide_extra: bool,
+    #[serde(default)]
+    pub compatibility: bool,
 }
 
 impl Options {
@@ -101,6 +103,7 @@ impl Options {
             .unwrap_or(Self {
                 sanctuary: false,
                 hide_extra: false,
+                compatibility: false,
             })
     }
     pub fn save(&self) -> io::Result<()> {

@@ -355,12 +355,18 @@ fn visible_terrain(a: &[u8; 100], b: &[u8; 100]) -> Option<u32> {
         support += 1;
         error += u32::from(d);
     }
-    if support < 70 || error > support * 2 {
+    // Allow a larger icon cluster only if the remaining samples agree
+    // almost exactly across three textured quadrants. The displacement
+    // must still beat every alternative by 16 points.
+    let partial = support < 70;
+    if support < 52 || error > support * 2 || (partial && error > support) {
         return None;
     }
     let textured = regions
         .into_iter()
-        .filter(|&(n, sum, sq)| n >= 12 && n * sq - sum * sum >= 25 * n * n)
+        .filter(|&(n, sum, sq)| {
+            n >= (if partial { 9 } else { 12 }) && n * sq - sum * sum >= 25 * n * n
+        })
         .count();
     (textured >= 3).then_some(4 * support - error)
 }
@@ -425,6 +431,8 @@ pub struct Session {
     last_change: Instant,
     scan_signature: Option<[u8; 100]>,
     last_fix: Instant,
+    // A search hint only. Never display it without a fresh absolute match.
+    recovery: Option<(MiniLock, Instant, [u8; 100])>,
 }
 
 impl Drop for Session {
@@ -458,6 +466,7 @@ impl Session {
             last_change: Instant::now(),
             scan_signature: None,
             last_fix: Instant::now(),
+            recovery: None,
         }
     }
 
@@ -596,8 +605,11 @@ impl Session {
                 }
                 *observed = now;
                 source = Some(MiniSource::Motion);
-            } else if anchor.elapsed() < Duration::from_millis(900)
-                && observed.elapsed() < Duration::from_millis(180)
+            } else if observed.elapsed() < Duration::from_millis(180)
+                && (anchor.elapsed() < Duration::from_millis(900)
+                    // A unique pixel displacement can bridge a slow correction.
+                    // Never extend the anchor itself with relative motion.
+                    || (shift_px.is_some() && anchor.elapsed() < Duration::from_millis(1500)))
             {
                 let shift = shift_px
                     .map(|(dx, dy)| {
@@ -634,15 +646,40 @@ impl Session {
                 }
             }
         }
-        // Before cancelling pending work, try a bounded local registration
-        // against the current frame. Never bridge a capture gap or a teleport.
-        if source.is_none()
-            && self
-                .reference
+        // Re-register against current pixels after an intermittent cover or
+        // capture stall. A gap invalidates motion, seeds and queued results.
+        let continuous = self
+            .reference
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(180));
+        if source.is_none() {
+            if !continuous && self.pose.is_some() {
+                self.pending = None;
+                self.seed = None;
+            }
+            let nearby = |when: &Instant, s: &[u8; 100]| {
+                when.elapsed() < Duration::from_millis(700)
+                    && (same_terrain(s, &signature) || visible_terrain(s, &signature).is_some())
+            };
+            let hint = self
+                .pose
                 .as_ref()
-                .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(180))
-        {
-            if let Some((old, _)) = &self.pose {
+                .filter(|_| {
+                    continuous
+                        || self
+                            .reference
+                            .as_ref()
+                            .zip(self.signature.as_ref())
+                            .is_some_and(|((_, t), s)| nearby(t, s))
+                })
+                .map(|(p, _)| p)
+                .or_else(|| {
+                    self.recovery
+                        .as_ref()
+                        .filter(|(_, t, s)| nearby(t, s))
+                        .map(|(p, _, _)| p)
+                });
+            if let Some(old) = hint {
                 let recovered = self
                     .tab
                     .as_ref()
@@ -654,19 +691,14 @@ impl Session {
                                 < 0.15
                     });
                 if let Some(lock) = recovered {
+                    self.last_fix = now;
+                    self.recovery = None;
                     self.pose = Some((lock, now));
                     self.reference = Some((grid.clone(), now));
                     self.signature = Some(signature);
                     source = Some(MiniSource::Absolute);
                 }
             }
-        }
-        if source.is_none() && self.pose.is_some() {
-            // A lost visual anchor can also mean a portal or an unobserved loading
-            // frame. Discard every correction and Tab seed from the old scene.
-            let tab = self.tab.take();
-            *self = Self::new(service, self.routes.clone(), None);
-            self.tab = tab;
         }
         if let Some(received) = self.pending.as_ref().map(|r| r.try_recv()) {
             if !matches!(received, Err(mpsc::TryRecvError::Empty)) {
@@ -715,6 +747,7 @@ impl Session {
                                 (p.cx, p.cy, p.span_x) == (lock.cx, lock.cy, lock.span_x)
                             });
                         self.last_fix = now;
+                        self.recovery = None;
                         self.routes = vec![lock.route_idx];
                         self.pose = Some((lock, now));
                         if !keep_reference {
@@ -725,6 +758,20 @@ impl Session {
                     }
                 }
             }
+        }
+        // Consume an already delivered correction first: it was verified on
+        // this frame and can prevent an unnecessary full-region restart.
+        if source.is_none() && self.pose.is_some() {
+            let recovery = self
+                .pose
+                .take()
+                .zip(self.reference.take())
+                .zip(self.signature)
+                .map(|(((p, _), (_, observed)), s)| (p, observed, s));
+            let tab = self.tab.take();
+            *self = Self::new(service, self.routes.clone(), None);
+            self.tab = tab;
+            self.recovery = recovery;
         }
         let interval = Duration::from_millis(match (&self.pose, &self.tab) {
             (Some(_), _) => 100,
@@ -1162,6 +1209,32 @@ mod tests {
     }
 
     #[test]
+    fn dense_icons_during_slow_registration_still_track_pixel_motion() {
+        let (pose, _, _) = sample();
+        let frame = RgbaImage::from_fn(120, 120, |x, y| {
+            let v = (x * 53 ^ y * 97 ^ (x * y * 13)) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let service = Corrections::new(None);
+        let mut session = Session::new(&service, vec![pose.route_idx], None);
+        let now = Instant::now();
+        let anchor = now - Duration::from_millis(1050);
+        session.pose = Some((pose.clone(), anchor));
+        session.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), now));
+        session.signature = Some(terrain_signature(&frame, 0, 0));
+        let mut moved = RgbaImage::from_fn(120, 120, |x, y| *frame.get_pixel((x + 2).min(119), y));
+        for (x, y, p) in moved.enumerate_pixels_mut() {
+            if (x < 44 || x > 77) && (y < 44 || y > 77) {
+                *p = image::Rgba([240, 60, 45, 255]);
+            }
+        }
+        let (found, source) = session.locate(&moved, &service).unwrap();
+        assert!(matches!(source, MiniSource::Motion));
+        assert!((found.cx - pose.cx - 2. * pose.span_x / 120.).abs() < 0.00001);
+        assert_eq!(session.pose.as_ref().unwrap().1, anchor);
+    }
+
+    #[test]
     fn markers_cannot_anchor_blank_or_unrelated_terrain() {
         let (_, mut original, _) = sample();
         add_markers(&mut original);
@@ -1270,6 +1343,27 @@ mod tests {
         assert!(matches!(source, MiniSource::Absolute));
         assert_eq!(found.route_idx, pose.route_idx);
         assert!((found.cx - pose.cx).abs() < 0.01 && (found.cy - pose.cy).abs() < 0.01);
+    }
+
+    #[test]
+    fn verified_hud_returns_on_first_clear_frame_after_cover_or_stall() {
+        let (pose, frame, _) = sample();
+        let service = Corrections::new(None);
+        for cover in [true, false] {
+            let mut s = Session::new(&service, vec![pose.route_idx], None);
+            let old = Instant::now() - Duration::from_millis(260);
+            s.pose = Some((pose.clone(), old));
+            s.reference = Some((high_pass(&minimap_patch(&frame, MOTION_GRID), 4), old));
+            s.signature = Some(terrain_signature(&frame, 0, 0));
+            if cover {
+                assert!(s.locate(&RgbaImage::new(120, 120), &service).is_none());
+                assert!(s.pose.is_none());
+            }
+            let (found, source) = s.locate(&frame, &service).unwrap();
+            assert!(matches!(source, MiniSource::Absolute));
+            assert_eq!(found.route_idx, pose.route_idx);
+            assert!((found.cx - pose.cx).abs() < 0.01 && (found.cy - pose.cy).abs() < 0.01);
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub struct Menu {
     pub choice: usize,
     pub overview: bool,
     pub show_extra: bool,
+    pub compatibility: bool,
     pub page: Page,
     pub dpi: u32,
     status_width: i32,
@@ -68,6 +69,7 @@ impl Menu {
             choice: 0,
             overview: false,
             show_extra: true,
+            compatibility: false,
             page: Page::Settings,
             dpi: 96,
             status_width: 0,
@@ -155,6 +157,18 @@ impl Menu {
                     (!self.show_extra) as _,
                     FIELD,
                     if self.show_extra { ACCENT } else { MUTED },
+                );
+                add(
+                    rect(207, self.size().1 - 61, 225, 26),
+                    if self.compatibility {
+                        "호환성 모드 켜짐 (재시작 후 적용)"
+                    } else {
+                        "호환성 모드 꺼짐 (재시작 후 적용)"
+                    },
+                    panel::COMPAT,
+                    (!self.compatibility) as _,
+                    FIELD,
+                    if self.compatibility { ACCENT } else { MUTED },
                 );
                 add(
                     rect(440, self.size().1 - 61, 108, 26),
@@ -375,6 +389,36 @@ impl Menu {
         }
         RestoreDC(dc, saved);
         DeleteObject(font);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatibility_control_toggles_without_overlapping_neighbors() {
+        let mut menu = Menu::new(vec!["자동".into()]);
+        menu.open = true;
+        for enabled in [true, false] {
+            menu.compatibility = enabled;
+            for pickers in [true, false] {
+                menu.pickers = pickers;
+                let items = menu.items();
+                let i = items
+                    .iter()
+                    .position(|item| item.id == panel::COMPAT)
+                    .unwrap();
+                let button = &items[i];
+                assert_eq!(button.value, usize::from(!enabled));
+                assert!(items[i - 1].rect.right <= button.rect.left);
+                assert!(button.rect.right <= items[i + 1].rect.left);
+                assert_eq!(
+                    menu.hit(((button.rect.top + 10) << 16 | 300) as isize),
+                    Some(i)
+                );
+            }
+        }
     }
 }
 

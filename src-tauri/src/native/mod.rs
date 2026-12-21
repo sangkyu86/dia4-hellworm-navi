@@ -2,16 +2,18 @@ mod canvas;
 mod data;
 mod desktop;
 mod diagnostics;
+mod dpi;
 mod instance;
 mod map;
 mod panel;
 mod panel_fallback;
+mod startup;
 mod tray;
 
 use canvas::{Bounds, DrawingSystem};
 use data::{Atlas, Options};
 use dia4_overlay_lib::{
-    overlay,
+    compatibility, overlay,
     worker::{self, AutoVisionEvent, WorkerShared},
 };
 use map::{Renderer, Scene};
@@ -229,8 +231,13 @@ impl Interface {
             "표시 오류 · 트레이에서 오버레이 복구"
         } else if let Some(warning) = self.health.key_warning() {
             warning
-        } else if self.open && !standalone && overlay::capture_warning() {
-            "캡처 제외 미지원 · 화면 녹화에 표시될 수 있음"
+        } else if self.open && self.opts.compatibility != compatibility::manual() {
+            "호환성 설정 변경 · 프로그램을 종료한 뒤 다시 실행하세요"
+        } else if self.open
+            && !standalone
+            && (overlay::capture_warning() || !compatibility::use_exclusion())
+        {
+            "캡처 제외 꺼짐 · 화면 녹화에 표시될 수 있음"
         } else if standalone {
             "지도 미리보기"
         } else if e.world_map.is_some() && pin.is_none() && win.found {
@@ -246,7 +253,7 @@ impl Interface {
             text.push_str("게임 연결 · ");
         }
         text.push_str(if self.settings_warning {
-            "설정을 이 세션에만 적용했습니다"
+            "설정 저장 실패 · 저장 폴더 권한 확인"
         } else {
             status
         });
@@ -516,6 +523,15 @@ impl Interface {
                 }
                 self.draw()?;
             }
+            panel::COMPAT if self.open && self.visible && (0..=1).contains(&value) => {
+                let old = self.opts.compatibility;
+                self.opts.compatibility = value == 1;
+                self.settings_warning = self.opts.save().is_err();
+                if self.settings_warning {
+                    self.opts.compatibility = old;
+                }
+                self.draw()?;
+            }
             panel::EXTRA if self.open && self.visible && (0..=1).contains(&value) => {
                 self.opts.hide_extra = value == 0;
                 self.settings_warning = self.opts.save().is_err();
@@ -532,22 +548,62 @@ impl Interface {
     }
 }
 
-pub fn run() -> io::Result<()> {
-    let Some(_instance) = instance::acquire()? else {
-        return Ok(());
+pub fn run(check_only: bool) -> io::Result<()> {
+    let result = run_app(check_only);
+    if let Err(e) = &result {
+        startup::record(&format!("failed {e}"));
+    }
+    result
+}
+
+fn run_app(check_only: bool) -> io::Result<()> {
+    let _instance = if check_only {
+        None
+    } else {
+        let Some(guard) = instance::acquire().inspect_err(|_| startup::begin(false))? else {
+            return Ok(());
+        };
+        Some(guard)
     };
+    startup::begin(check_only);
+    startup::record("settings");
+    let opts = Options::load();
+    compatibility::initialize(opts.compatibility);
+    startup::probe();
+    startup::record("GDI+");
     let _graphics = DrawingSystem::start()?;
+    startup::record("atlas");
     let atlas = std::rc::Rc::new(Atlas::load()?);
     unsafe {
+        startup::record("windows");
         register(MAP_CLASS, Some(DefWindowProcW), null_mut())?;
         register("Dia4NativePanel", Some(panel::proc), null_mut())?;
         let layer = create_layer()?;
+        startup::record("panel");
         let panel = Panel::new(&atlas)?;
         let hwnd = panel.hwnd;
         let desktop = desktop::Desktop::new(hwnd, atlas.clone())?;
+        if check_only {
+            overlay::apply_overlay_flags(hwnd as isize, true, true).map_err(io::Error::other)?;
+            startup::record(&format!(
+                "dpi={} exclusion_warning={}",
+                dpi::window(hwnd),
+                overlay::capture_warning()
+            ));
+            DestroyWindow(layer);
+            if startup::capture_status() != "성공" {
+                return Err(io::Error::other("GDI capture"));
+            }
+            startup::record("check complete");
+            return Ok(());
+        }
         let f8 = RegisterHotKey(hwnd, 8, MOD_NOREPEAT, VK_F8 as u32) != 0;
         let f9 = RegisterHotKey(hwnd, 9, MOD_NOREPEAT, VK_F9 as u32) != 0;
         overlay::apply_overlay_flags(hwnd as isize, f9, true).map_err(io::Error::other)?;
+        startup::record(&format!(
+            "F8={f8} F9={f9} exclusion_warning={}",
+            overlay::capture_warning()
+        ));
         let shared = Arc::new(WorkerShared::default());
         shared.overlay_hwnd.store(hwnd as isize, Ordering::Relaxed);
         let event = AutoVisionEvent {
@@ -565,7 +621,7 @@ pub fn run() -> io::Result<()> {
         };
         let mut ui = Interface {
             atlas,
-            opts: Options::load(),
+            opts,
             renderer: Renderer::default(),
             layer,
             panel,
@@ -582,7 +638,9 @@ pub fn run() -> io::Result<()> {
         };
         SetTimer(hwnd, panel::HEALTH_TIMER, 2000, None);
         ui.config();
+        startup::record("first draw");
         ui.draw()?;
+        startup::record("vision worker");
         // Keep one pending snapshot. A modal dialog or a busy frame must not
         // build a queue of obsolete positions for the minimap.
         let latest = Arc::new(Mutex::new(None));
@@ -598,6 +656,7 @@ pub fn run() -> io::Result<()> {
                 }
             }
         })?;
+        startup::record("ready");
         let result = (|| -> io::Result<()> {
             let mut msg: MSG = mem::zeroed();
             loop {

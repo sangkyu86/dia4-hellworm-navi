@@ -67,6 +67,40 @@ mod tests {
     }
 
     #[test]
+    fn tab_uses_verified_hud_region_and_rejects_wrong_terrain() {
+        let route = automatch::route_index("hawezar-wejinani").unwrap();
+        let other = automatch::route_index("skovos-east").unwrap();
+        let map = image::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/resources/previews/hawezar-wejinani.webp"
+        ))
+        .unwrap()
+        .into_rgba8();
+        let frame = Arc::new(image::imageops::resize(
+            &map,
+            800,
+            450,
+            image::imageops::FilterType::Triangle,
+        ));
+        let cancel = AtomicBool::new(false);
+        let fast = automatch::world_from_hud(&frame, route, &cancel).expect("HUD lookup");
+        assert_eq!(fast.best.route_idx, route);
+        assert!(automatch::world_from_hud(&frame, other, &cancel).is_none());
+        for hint in [route, other] {
+            let mut session = WorldSession::new();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                if let Some(pose) = session.locate_with_hud(&frame, &[other, route], Some(hint)) {
+                    assert_eq!(pose.route_idx, route);
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
     fn open_tab_tracks_off_centre_zoom_in_and_out_without_dropping_the_route() {
         use image::{imageops, Rgba};
 
@@ -233,6 +267,7 @@ struct Reading {
 }
 
 struct Request {
+    hud: Option<usize>,
     frame: Arc<RgbaImage>,
     routes: Vec<usize>,
     cancel: Arc<AtomicBool>,
@@ -281,12 +316,17 @@ impl WorldSession {
             .spawn(move || {
                 let mut last_label = None;
                 while let Ok(job) = recv.recv() {
-                    let terrain = automatch::search_world_cancellable(
-                        &job.frame,
-                        &job.routes,
-                        0,
-                        &job.cancel,
-                    );
+                    let terrain = job
+                        .hud
+                        .and_then(|route| automatch::world_from_hud(&job.frame, route, &job.cancel))
+                        .or_else(|| {
+                            automatch::search_world_cancellable(
+                                &job.frame,
+                                &job.routes,
+                                0,
+                                &job.cancel,
+                            )
+                        });
                     if job.cancel.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -363,7 +403,17 @@ impl WorldSession {
             .map(|last| &last.pose)
     }
 
+    #[cfg(test)]
     pub fn locate(&mut self, frame: &Arc<RgbaImage>, routes: &[usize]) -> Option<&WorldLock> {
+        self.locate_with_hud(frame, routes, None)
+    }
+
+    pub fn locate_with_hud(
+        &mut self,
+        frame: &Arc<RgbaImage>,
+        routes: &[usize],
+        hud: Option<usize>,
+    ) -> Option<&WorldLock> {
         if self.routes != routes {
             // Pinning a recognized route puts it first on the next UI update.
             // The pending comparison still covers exactly the same candidates.
@@ -484,6 +534,7 @@ impl WorldSession {
         if self
             .send
             .try_send(Request {
+                hud: hud.filter(|id| routes.contains(id)),
                 frame: Arc::clone(frame),
                 routes: routes.to_vec(),
                 cancel: cancel.clone(),

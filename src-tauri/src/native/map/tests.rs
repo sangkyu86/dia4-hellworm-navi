@@ -10,7 +10,7 @@ fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() 
     let atlas = Atlas::load().unwrap();
     let route = &atlas.routes[0];
     let opts: Options = serde_json::from_str(r#"{"sanctuary":false}"#).unwrap();
-    assert!(!opts.hide_extra);
+    assert!(!opts.hide_extra && !opts.compatibility);
     let mut event = AutoVisionEvent {
         pinned_route_id: Some(route.id.clone()),
         window: WindowRectInfo {
@@ -205,9 +205,11 @@ fn extra_toggle_only_removes_teal_sites_and_survives_reload() {
                 let opts = Options {
                     sanctuary: all,
                     hide_extra: !visible,
+                    compatibility: all,
                 };
                 let loaded: Options =
                     serde_json::from_slice(&serde_json::to_vec(&opts).unwrap()).unwrap();
+                assert_eq!(loaded.compatibility, all);
                 let scene = Scene {
                     bounds: Bounds {
                         x: 0,
