@@ -6,28 +6,35 @@ struct Map {
     detail: Detail,
     levels: [Grid; 2],
 }
+fn planes(id: &str) -> Option<(&'static [u8], &'static [u8])> {
+    include!(concat!(env!("OUT_DIR"), "/hud_planes.rs"))
+}
+
 static CACHE: OnceLock<Vec<Option<Map>>> = OnceLock::new();
 fn maps() -> &'static [Option<Map>] {
     CACHE.get_or_init(|| {
         templates()
             .iter()
             .map(|t| {
-                let img =
-                    image::load_from_memory_with_format(preview(&t.id)?, image::ImageFormat::WebP)
-                        .ok()?
-                        .into_rgba8();
-                let mut full = image_to_grid(&img, 300, None);
-                full.m = Vec::new();
+                let (raw, detail) = planes(&t.id)?;
+                let full = Grid {
+                    w: 300,
+                    h: raw.len() / (300 * 4),
+                    v: raw
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                        .collect(),
+                    m: Vec::new(),
+                };
                 let levels = [2, 4].map(|d| {
                     let mut g = resample(full.w, full.h, &full.v, full.w / d, full.h / d);
                     g.m = Vec::new();
                     g
                 });
-                let high = image_to_grid(&img, 600, None);
                 let detail = Detail {
-                    w: high.w,
-                    h: high.h,
-                    v: high.v.iter().map(|x| x.round() as u8).collect(),
+                    w: 600,
+                    h: detail.len() / 600,
+                    v: detail,
                 };
                 Some(Map {
                     full,
@@ -44,7 +51,7 @@ fn maps() -> &'static [Option<Map>] {
 struct Detail {
     w: usize,
     h: usize,
-    v: Vec<u8>,
+    v: &'static [u8],
 }
 impl Detail {
     fn sample(&self, p: &MiniLock) -> Option<(Grid, usize, usize)> {
@@ -77,7 +84,7 @@ impl Detail {
     }
 }
 
-fn precise(hud: &RgbaImage, p: &MiniLock, patches: &mut HashMap<usize, Grid>) -> Option<MiniLock> {
+fn precise<'a>(p: &MiniLock, patch_at: &impl Fn(usize) -> &'a Grid) -> Option<MiniLock> {
     let d = &maps()[p.route_idx].as_ref()?.detail;
     let (g, l, t) = d.sample(p)?;
     let seed = MiniLock {
@@ -86,8 +93,8 @@ fn precise(hud: &RgbaImage, p: &MiniLock, patches: &mut HashMap<usize, Grid>) ->
         span_x: p.span_x * d.w as f32 / g.w as f32,
         ..p.clone()
     };
-    let m = refine(&g, hud, &seed, patches, 3, 5)?;
-    let raw = patches.get(&((m.span_x * g.w as f32).round() as usize))?;
+    let m = refine(&g, &seed, patch_at, 3, 5)?;
+    let raw = patch_at((m.span_x * g.w as f32).round() as usize);
     let edge = edge_score(&g, raw, &m)?;
     Some(MiniLock {
         cx: (m.cx * g.w as f32 + l as f32) / d.w as f32,
@@ -96,6 +103,10 @@ fn precise(hud: &RgbaImage, p: &MiniLock, patches: &mut HashMap<usize, Grid>) ->
         score: (m.score + 2. * edge) / 3.,
         ..m
     })
+}
+
+fn search_patch(hud: &RgbaImage, size: usize) -> Grid {
+    clean_hud_patch(hud, size, 0.14)
 }
 
 fn texture(g: &Grid) -> bool {
@@ -110,13 +121,55 @@ fn texture(g: &Grid) -> bool {
     n >= 48. && q * n - s * s > n * n
 }
 
-fn peaks(hud: &RgbaImage, patch: &Grid, cancelled: &impl Fn() -> bool) -> Option<Vec<MiniLock>> {
-    let mut seeds = Vec::with_capacity(2 * 19 * maps().len());
+// Only full acquisition runs these batches. Keep the registration thread
+// working too, and merge in input order so ties are deterministic.
+fn batches(
+    n: usize,
+    work: impl Fn(std::ops::Range<usize>) -> Option<Vec<MiniLock>> + Sync,
+) -> Option<Vec<MiniLock>> {
+    let threads = if crate::resources::light() || n < 16 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 4))
+    };
+    if threads == 1 {
+        return work(0..n);
+    }
+    std::thread::scope(|scope| {
+        let work = &work;
+        let range = |i: usize| i * n / threads..(i + 1) * n / threads;
+        let jobs: Vec<_> = (1..threads)
+            .map(|i| {
+                let part = range(i);
+                std::thread::Builder::new().spawn_scoped(scope, move || work(part))
+            })
+            .collect();
+        let mut all = work(range(0))?;
+        for (i, job) in jobs.into_iter().enumerate() {
+            let part = match job {
+                Ok(handle) => handle.join().expect("HUD search thread"),
+                Err(_) => work(range(i + 1)),
+            };
+            all.extend(part?);
+        }
+        Some(all)
+    })
+}
+
+fn peaks(
+    hud: &RgbaImage,
+    patch: &Grid,
+    cancelled: &impl Fn() -> bool,
+    routes: std::ops::Range<usize>,
+) -> Option<Vec<MiniLock>> {
+    let mut seeds = Vec::with_capacity(2 * 19 * routes.len());
     #[cfg(target_arch = "x86_64")]
     let mut scores = Vec::new();
     let mut patches = HashMap::new();
-    for (route_idx, map) in maps().iter().enumerate() {
-        let Some(map) = map else { continue };
+    for route_idx in routes {
+        let Some(map) = &maps()[route_idx] else {
+            continue;
+        };
         // Cover each zoom band on the smallest grid with sufficient support.
         const SIZES: [&[usize]; 2] = [
             &[7, 8, 9, 10, 11, 12, 13, 14, 16],
@@ -174,7 +227,7 @@ fn peaks(hud: &RgbaImage, patch: &Grid, cancelled: &impl Fn() -> bool) -> Option
                 }
                 let p = patches
                     .entry(side)
-                    .or_insert_with(|| masked_patch(hud, side, 0.14));
+                    .or_insert_with(|| search_patch(hud, side));
                 if let Some((score, s, x, y)) =
                     slide_patch(level, p, (0, level.w as i32), (0, level.h as i32), 1, 0)
                 {
@@ -185,24 +238,20 @@ fn peaks(hud: &RgbaImage, patch: &Grid, cancelled: &impl Fn() -> bool) -> Option
             }
         }
     }
-    seeds.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
     Some(seeds)
 }
 
-fn refine(
+fn refine<'a>(
     g: &Grid,
-    hud: &RgbaImage,
     p: &MiniLock,
-    patches: &mut HashMap<usize, Grid>,
+    patch_at: &impl Fn(usize) -> &'a Grid,
     radius: i32,
     delta: usize,
 ) -> Option<MiniLock> {
     let base = (p.span_x * g.w as f32).round() as usize;
     let mut best = None;
     for size in base.saturating_sub(delta).max(10)..=base + delta {
-        let patch = patches
-            .entry(size)
-            .or_insert_with(|| masked_patch(hud, size, 0.14));
+        let patch = patch_at(size);
         let h = size as f32 * 0.5;
         let x = (p.cx * g.w as f32 - h).round() as i32;
         let y = (p.cy * g.h as f32 - h).round() as i32;
@@ -249,17 +298,20 @@ fn edge_score(g: &Grid, raw: &Grid, p: &MiniLock) -> Option<f32> {
     .map(|r| r.0)
 }
 
-pub(super) fn find(hud: &RgbaImage, cancelled: &impl Fn() -> bool) -> Option<MiniLock> {
+pub(super) fn find(hud: &RgbaImage, cancelled: &(impl Fn() -> bool + Sync)) -> Option<MiniLock> {
     if hud.width() < 32 || hud.height() < 32 {
         return None;
     }
-    let patch = masked_patch(hud, 12, 0.14);
+    let patch = search_patch(hud, 12);
     if cancelled() || !texture(&patch) {
         return None;
     }
-    let seeds = peaks(hud, &patch, cancelled)?;
-    let mut patches = HashMap::new();
-    let mut ranked = Vec::new();
+    let mut seeds = batches(maps().len(), |range| peaks(hud, &patch, cancelled, range))?;
+    seeds.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+    // Full and detail searches share each resampled HUD size, including
+    // across worker threads. Each search window is bounded by the map width.
+    let cache: Vec<OnceLock<Grid>> = (0..=600).map(|_| OnceLock::new()).collect();
+    let patch_at = |size: usize| cache[size].get_or_init(|| search_patch(hud, size));
     // Broaden the shortlist only if weak or repeated terrain makes the
     // low-resolution ordering unreliable.
     let limit = match seeds.as_slice() {
@@ -267,25 +319,29 @@ pub(super) fn find(hud: &RgbaImage, cancelled: &impl Fn() -> bool) -> Option<Min
         [a, ..] if a.score < 0.80 => 96,
         _ => 64,
     };
-    for p in seeds.iter().take(limit) {
-        if cancelled() {
-            return None;
+    let mut ranked = batches(limit.min(seeds.len()), |range| {
+        let mut ranked = Vec::new();
+        for p in &seeds[range] {
+            if cancelled() {
+                return None;
+            }
+            let g = &maps()[p.route_idx].as_ref()?.full;
+            let delta = ((p.span_x * g.w as f32 * 0.08).round() as usize).clamp(2, 5);
+            let Some(mut m) = refine(g, p, &patch_at, 3, delta) else {
+                continue;
+            };
+            if m.score < 0.74 {
+                continue;
+            }
+            let size = (m.span_x * g.w as f32).round() as usize;
+            let Some(edge) = edge_score(g, patch_at(size), &m) else {
+                continue;
+            };
+            m.score = (m.score + edge) * 0.5;
+            ranked.push(m);
         }
-        let g = &maps()[p.route_idx].as_ref()?.full;
-        let delta = ((p.span_x * g.w as f32 * 0.08).round() as usize).clamp(2, 5);
-        let Some(mut m) = refine(g, hud, p, &mut patches, 3, delta) else {
-            continue;
-        };
-        if m.score < 0.74 {
-            continue;
-        }
-        let size = (m.span_x * g.w as f32).round() as usize;
-        let Some(edge) = edge_score(g, &patches[&size], &m) else {
-            continue;
-        };
-        m.score = (m.score + edge) * 0.5;
-        ranked.push(m);
-    }
+        Some(ranked)
+    })?;
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
     if ranked.first()?.span_x < 0.11 {
         let mut checked = Vec::new();
@@ -294,7 +350,7 @@ pub(super) fn find(hud: &RgbaImage, cancelled: &impl Fn() -> bool) -> Option<Min
                 return None;
             }
             if p.span_x < 0.13 {
-                if let Some(m) = precise(hud, p, &mut patches) {
+                if let Some(m) = precise(p, &patch_at) {
                     checked.push(m);
                 }
             } else {
@@ -334,9 +390,8 @@ pub(super) fn recover_masked(hud: &RgbaImage, p: &MiniLock) -> Option<MiniLock> 
     if !texture(&patch) {
         return None;
     }
-    let mut patches = HashMap::from([(size, patch)]);
-    let m = refine(g, hud, p, &mut patches, 5, 0)?;
-    if m.score < 0.82 || !near(&m, p) || edge_score(g, &patches[&size], &m)? < 0.68 {
+    let m = refine(g, p, &|_| &patch, 5, 0)?;
+    if m.score < 0.82 || !near(&m, p) || edge_score(g, &patch, &m)? < 0.68 {
         return None;
     }
     Some(MiniLock {
@@ -379,11 +434,15 @@ fn masked_recovery_needs_real_terrain_beneath_icons() {
 
 pub(super) fn confirm(hud: &RgbaImage, p: &MiniLock) -> Option<MiniLock> {
     let g = &maps()[p.route_idx].as_ref()?.full;
-    let mut patches = HashMap::new();
-    let m = refine(g, hud, p, &mut patches, 5, 0)?;
+    let size = (p.span_x * g.w as f32).round() as usize;
+    if !(10..=g.w.min(g.h)).contains(&size) {
+        return None;
+    }
+    let patch = search_patch(hud, size);
+    let m = refine(g, p, &|_| &patch, 5, 0)?;
     if !near(&m, p) || m.score < 0.80 {
         return None;
     }
-    let edge = edge_score(g, patches.values().next()?, &m)?;
+    let edge = edge_score(g, &patch, &m)?;
     (edge >= 0.68).then_some(m)
 }

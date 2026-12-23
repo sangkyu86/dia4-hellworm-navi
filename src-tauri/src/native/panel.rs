@@ -28,6 +28,9 @@ pub const OPEN: u16 = 109;
 pub const TRAY_MENU: u16 = 110;
 pub const DIAG: u16 = 111;
 pub const COMPAT: u16 = 113;
+pub const KEYS: u16 = 116;
+pub const BOSS: u16 = 114;
+pub const CAPTURE: u16 = 115;
 pub const RESTORE: u16 = 112;
 pub const HEALTH_TIMER: usize = 2;
 
@@ -49,7 +52,9 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         // The main loop normally consumes these before DispatchMessageW. A native
         // menu or WebView startup can dispatch them here from a nested loop.
-        EVENT_ACTION | EVENT_LAYOUT | WM_HOTKEY if msg != WM_HOTKEY || matches!(wp, 8 | 9) => {
+        EVENT_ACTION | EVENT_LAYOUT | WM_HOTKEY
+            if msg != WM_HOTKEY || (1..=super::hotkeys::LAST as usize).contains(&wp) =>
+        {
             DEFERRED.with_borrow_mut(|queue| {
                 queue.push_back(MSG {
                     hwnd,
@@ -152,6 +157,9 @@ fn create_web(hwnd: HWND) -> Option<WebView> {
                 return;
             };
             let (id, value) = match (m.action.as_str(), m.value.as_deref()) {
+                ("keys", Some("0")) => (KEYS, 0),
+                ("keys", Some("1")) => (KEYS, 1),
+                ("keys", Some("2")) => (KEYS, 2),
                 ("ready", _) => (READY, 0),
                 ("exit", _) => (EXIT, 0),
                 ("close", _) => (CLOSE, 0),
@@ -163,6 +171,8 @@ fn create_web(hwnd: HWND) -> Option<WebView> {
                 },
                 ("compatibility", Some("0")) => (COMPAT, 0),
                 ("compatibility", Some("1")) => (COMPAT, 1),
+                ("boss", Some("0")) => (BOSS, 0),
+                ("boss", Some("1")) => (BOSS, 1),
                 ("extra", Some("0")) => (EXTRA, 0),
                 ("extra", Some("1")) => (EXTRA, 1),
                 ("mode", Some("0")) => (MODE, 0),
@@ -349,6 +359,24 @@ impl Panel {
             }
         }
     }
+    // Only update the open settings panel. Avoid resending all routes or
+    // touching the map renderer on every countdown tick.
+    pub fn tick_boss(&self) {
+        if !self.shown {
+            return;
+        }
+        if let Some(web) = self.web.as_ref().filter(|_| self.web_visible) {
+            let _ = web.evaluate_script(&format!(
+                "window.updateBossCountdown?.('{}')",
+                super::boss::countdown()
+            ));
+        } else if self.menu.borrow().page == Page::Settings {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
     pub fn update(
         &mut self,
         area: Bounds,
@@ -373,6 +401,8 @@ impl Panel {
                 || m.status != status
                 || m.choice != choice
                 || m.overview != opt.sanctuary
+                || m.keys != opt.hotkeys
+                || m.show_boss == opt.hide_boss
                 || m.show_extra == opt.hide_extra
                 || m.compatibility != opt.compatibility
                 || m.dpi != dpi
@@ -380,6 +410,7 @@ impl Panel {
             if m.status != status {
                 status.clone_into(&mut m.status);
             }
+            m.keys = opt.hotkeys;
             if !open && self.dirty {
                 m.dpi = dpi;
                 m.measure_status();
@@ -393,6 +424,7 @@ impl Panel {
             m.pickers = pickers;
             m.choice = choice;
             m.overview = opt.sanctuary;
+            m.show_boss = !opt.hide_boss;
             m.show_extra = !opt.hide_extra;
             m.compatibility = opt.compatibility;
             m.dpi = dpi;
@@ -420,7 +452,7 @@ impl Panel {
             return;
         }
         let (w, h) = if show_web {
-            (560, if pickers { 140 } else { 108 })
+            (560, if pickers { 204 } else { 172 })
         } else {
             self.menu.borrow().size()
         };
@@ -483,7 +515,7 @@ impl Panel {
                     .collect();
                 let state = serde_json::json!({"status":status, "routeName":"", "isLocked":false,
                     "pickers":pickers, "routes":routes, "choice": if choice == 0 { String::new() } else { choice.to_string() },
-                    "compatibility":opt.compatibility,"showExtra":!opt.hide_extra, "overview":opt.sanctuary, "confirmRequest":self.confirm, "epoch":self.epoch});
+                    "version":env!("CARGO_PKG_VERSION"),"hotkeys":opt.hotkeys.map(super::hotkeys::label),"compatibility":opt.compatibility,"showBoss":!opt.hide_boss,"bossCountdown":super::boss::countdown(),"showExtra":!opt.hide_extra, "overview":opt.sanctuary, "confirmRequest":self.confirm, "epoch":self.epoch});
                 let _ = web.evaluate_script(&format!("window.updateToolbar({state})"));
             }
             unsafe {

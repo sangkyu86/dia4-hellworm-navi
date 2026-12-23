@@ -265,8 +265,30 @@ impl Canvas {
     /// Turn the GDI status strip into premultiplied pixels. Only the dark
     /// background is translucent. Glyph interiors stay opaque.
     pub fn paint_status(&mut self, menu: &super::panel_fallback::Menu) -> io::Result<()> {
+        self.paint_strip(|dc| unsafe { menu.paint(dc) })
+    }
+
+    pub fn paint_strip(&mut self, draw: impl FnOnce(HDC)) -> io::Result<()> {
+        self.paint_pixels(draw, |pixels| {
+            for pixel in pixels {
+                let rgb = *pixel & 0xffffff;
+                *pixel = if rgb == 0x020617 {
+                    0x8001030c
+                } else {
+                    0xff000000 | rgb
+                };
+            }
+        })
+    }
+
+    /// Convert GDI output to premultiplied BGRA before presenting a layered window.
+    pub fn paint_pixels(
+        &mut self,
+        draw: impl FnOnce(HDC),
+        finish: impl FnOnce(&mut [u32]),
+    ) -> io::Result<()> {
+        draw(self.dc);
         unsafe {
-            menu.paint(self.dc);
             GdiFlush();
             let mut section: DIBSECTION = mem::zeroed();
             if GetObjectW(
@@ -283,14 +305,7 @@ impl Canvas {
                 section.dsBm.bmBits.cast::<u32>(),
                 self.w as usize * self.h as usize,
             );
-            for pixel in pixels {
-                let rgb = *pixel & 0xffffff;
-                *pixel = if rgb == 0x020617 {
-                    0x8001030c
-                } else {
-                    0xff000000 | rgb
-                };
-            }
+            finish(pixels);
         }
         Ok(())
     }
@@ -305,15 +320,41 @@ impl Canvas {
         Ok(())
     }
 
+    fn blend() -> BLENDFUNCTION {
+        BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 248,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn preview_on(&self, dc: HDC, x: i32, y: i32) {
+        unsafe {
+            assert_ne!(
+                AlphaBlend(
+                    dc,
+                    x,
+                    y,
+                    self.w,
+                    self.h,
+                    self.dc,
+                    0,
+                    0,
+                    self.w,
+                    self.h,
+                    Self::blend()
+                ),
+                0
+            );
+        }
+    }
+
     pub fn present(&self, hwnd: HWND, b: Bounds) -> io::Result<()> {
         unsafe {
             check(gp::GdipFlush(self.g, gp::FlushIntentionSync))?;
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 248,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
+            let blend = Self::blend();
             if UpdateLayeredWindow(
                 hwnd,
                 null_mut(),

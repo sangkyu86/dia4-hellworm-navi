@@ -185,6 +185,7 @@ impl Corrections {
         let (send, recv) = mpsc::sync_channel::<Request>(1);
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
+        let owner = std::thread::current();
         std::thread::Builder::new()
             .name("d4-minimap-registration".into())
             .spawn(move || {
@@ -211,7 +212,12 @@ impl Corrections {
                                     .map(|p| (p, job.captured, true))
                             });
                         if !stale() {
-                            let _ = job.reply.send(pose);
+                            // Recheck a successful acquisition on the very next
+                            // frame instead of sleeping out the 80 ms polling cycle.
+                            let found = pose.is_some();
+                            if job.reply.send(pose).is_ok() && found {
+                                owner.unpark();
+                            }
                         }
                         continue;
                     }
@@ -1071,6 +1077,17 @@ mod tests {
     #[test]
     #[ignore = "additional HUD positions, brightness, occlusion and decoys"]
     fn global_variants() {
+        variants(false);
+    }
+
+    #[test]
+    #[ignore = "crowded HUD acquisition with mixed-color icons"]
+    fn global_crowded() {
+        variants(true);
+    }
+
+    fn variants(crowded: bool) {
+        let mut assisted = 0;
         let mut hits = 0;
         let mut total = 0;
         for (idx, t) in templates()
@@ -1081,6 +1098,20 @@ mod tests {
             let map = image::load_from_memory(preview(&t.id).unwrap())
                 .unwrap()
                 .into_rgba8();
+            let tab = tab_terrain::TabTerrain::capture(
+                &map,
+                &WorldLock {
+                    route_idx: idx,
+                    source: TerrainSource::Luminance,
+                    f: 1.,
+                    ox: 0.,
+                    oy: 0.,
+                    score: 1.,
+                    signed: 1.,
+                },
+                idx,
+            )
+            .unwrap();
             for (x, y, frac) in [
                 (0.34, 0.32, 0.072),
                 (0.56, 0.69, 0.157),
@@ -1110,7 +1141,32 @@ mod tests {
                         *p = image::Rgba([255, 210, 38, 255]);
                     }
                 }
+                if crowded {
+                    for (u, v, p) in hud.enumerate_pixels_mut() {
+                        for (x, y, r, color) in [
+                            (48, 84, 10, [252, 242, 232]),
+                            (114, 45, 9, [246, 164, 35]),
+                            (123, 127, 12, [240, 65, 35]),
+                            (79, 143, 8, [58, 175, 255]),
+                            (150, 83, 9, [253, 250, 242]),
+                        ] {
+                            if u.abs_diff(x).pow(2) + v.abs_diff(y).pow(2) < r * r {
+                                *p = image::Rgba([color[0], color[1], color[2], 255]);
+                            }
+                        }
+                    }
+                }
                 total += 1;
+                if let Some(m) = tab.locate(&hud, None, None) {
+                    let (u, v, s, _) = m.view_on_route(idx);
+                    assert!(
+                        (u - x).hypot((v - y) / t.aspect) / frac < 0.15
+                            && (s / frac - 1.).abs() < 0.2,
+                        "wrong Tab {} {m:?}",
+                        t.id
+                    );
+                    assisted += 1;
+                }
                 if let Some(m) =
                     discovery::find(&hud, || false).and_then(|p| discovery::confirm(&hud, &p))
                 {
@@ -1125,8 +1181,9 @@ mod tests {
                 }
             }
         }
-        eprintln!("variants {hits}/{total}");
+        eprintln!("variants crowded={crowded} {hits}/{total} tab={assisted}/{total}");
         assert_eq!(hits, total);
+        assert_eq!(assisted, total);
     }
 
     #[test]
@@ -1154,6 +1211,12 @@ mod tests {
                 image::Rgba([shade, shade, shade, 255])
             });
             assert!(discovery::find(&hud, || false).is_none(), "decoy {kind}");
+            let mut marked = hud;
+            add_markers(&mut marked);
+            assert!(
+                discovery::find(&marked, || false).is_none(),
+                "marked decoy {kind}"
+            );
         }
     }
 

@@ -45,7 +45,7 @@ impl Health {
     }
 
     pub fn observe(&mut self, event: &AutoVisionEvent) {
-        if event.window.found && event.window.is_foreground {
+        if event.window.can_track() {
             // Never include screenshots, window titles, OCR content or file paths.
             use std::fmt::Write;
             let tab = event.screen_state == "world_map";
@@ -88,9 +88,9 @@ impl Health {
     pub fn key_warning(&self) -> Option<&'static str> {
         match self.keys {
             [true, true] => None,
-            [true, false] => Some("F9 등록 실패 · 트레이 설정 사용"),
-            [false, true] => Some("F8 등록 실패 · 트레이 사용"),
-            _ => Some("F8/F9 등록 실패 · 트레이 사용"),
+            [true, false] => Some("설정 키 등록 실패 · 트레이 설정 사용"),
+            [false, true] => Some("표시 키 등록 실패 · 트레이 사용"),
+            _ => Some("단축키 등록 실패 · 트레이 사용"),
         }
     }
 }
@@ -119,17 +119,17 @@ impl Interface {
                 "Dia4 Hellworm Overlay v{}\r\nWindows {} · RAM 가용/전체 {} · 경량 {}\r\n",
                 "호환성 모드 현재 {} / 다음 실행 {} · 캡처 제외 요청 {} · 시작 캡처 {}\r\n",
                 "주 화면 {}x{} · 모니터 {}개 · 설정 창 DPI {}\r\n",
-                "게임 감지 {} · 게임/설정 활성 {} · 영역 {}x{} @ {},{}\r\n",
+                "게임 감지 {} · 게임/설정 활성 {} · 추적 가능 {} · 영역 {}x{} @ {},{}\r\n",
                 "표시 설정 {} · 설정 열림 {} · 패널 표시 {} · 경로 창 표시 {}\r\n",
-                "단축키 등록 F8 {} / F9 {} · 캡처 제외 실패 {}\r\n",
+                "단축키 등록 {} {} / {} {} · 캡처 제외 실패 {}\r\n",
                 "미니맵 추적 중단 {}회 · 최근 복귀 {}ms · 상하 여백 오차 보정 {}회\r\n",
                 "최근 캡처 {} · 현재 상태 {} · 수동 경로 {}\r\n최근 활성 화면 {}\r\n최근 Tab {} {} · 미니맵 최고 {:.2}\r\n복구 {}회 · 표시 오류 {}"),
                 env!("CARGO_PKG_VERSION"),version,ram,yes(dia4_overlay_lib::resources::light()),
-                yes(compatibility::manual()),yes(self.opts.compatibility),yes(compatibility::use_exclusion()),startup::capture_status(),
+                yes(compatibility::manual()),yes(self.opts.compatibility),yes(compatibility::use_exclusion() && !overlay::include_in_capture()),startup::capture_status(),
                 GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN),GetSystemMetrics(SM_CMONITORS),dpi::window(hwnd),
-                yes(w.found),yes(w.is_foreground && w.found),w.width,w.height,w.x,w.y,
+                yes(w.found),yes(w.is_foreground && w.found),yes(w.can_track()),w.width,w.height,w.x,w.y,
                 yes(self.visible),yes(self.open),yes(IsWindowVisible(hwnd)!=0),yes(IsWindowVisible(self.layer)!=0),
-                yes(h.keys[0]),yes(h.keys[1]),yes(overlay::capture_warning()),
+                super::hotkeys::label(self.opts.hotkeys[0]),yes(h.keys[0]),super::hotkeys::label(self.opts.hotkeys[1]),yes(h.keys[1]),yes(overlay::capture_warning()),
                 self.shared.hud_losses.load(Ordering::Relaxed), self.shared.last_hud_gap_ms.load(Ordering::Relaxed),
                 self.shared.bar_jitter.load(Ordering::Relaxed), capture,self.event.status,
                 self.manual.map(|i|self.atlas.routes[i].name.as_str()).unwrap_or("자동"),

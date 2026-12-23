@@ -59,7 +59,7 @@ impl Scene {
         visible: bool,
     ) -> Option<Self> {
         let win = &e.window;
-        if !visible || !win.found || (!opened && !win.is_foreground) {
+        if !visible || !win.found || (!opened && !win.can_track()) {
             return None;
         }
         let (w, h) = (win.width as f32, win.height as f32);

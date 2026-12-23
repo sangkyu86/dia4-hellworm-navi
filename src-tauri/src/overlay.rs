@@ -3,6 +3,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static CAPTURE_WARNING: AtomicBool = AtomicBool::new(false);
 
+// The native UI owns all overlay HWNDs. Reset to capture exclusion on restart.
+thread_local! {
+    static INCLUDE_IN_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn include_in_capture() -> bool {
+    INCLUDE_IN_CAPTURE.with(|v| v.get())
+}
+
+pub fn set_include_in_capture(enabled: bool) {
+    INCLUDE_IN_CAPTURE.with(|v| v.set(enabled));
+}
+
 pub fn capture_warning() -> bool {
     CAPTURE_WARNING.load(Ordering::Relaxed)
 }
@@ -65,6 +78,8 @@ mod tests {
 pub struct WindowRectInfo {
     pub found: bool,
     pub is_foreground: bool,
+    #[serde(default)]
+    pub background: Background,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -72,9 +87,23 @@ pub struct WindowRectInfo {
     pub window_title: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Background {
+    #[default]
+    Covered,
+    Uncovered,
+    Snipping,
+}
+
+impl WindowRectInfo {
+    pub fn can_track(&self) -> bool {
+        self.found && (self.is_foreground || self.background == Background::Uncovered)
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
-    use super::WindowRectInfo;
+    use super::{Background, WindowRectInfo};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -131,7 +160,7 @@ mod win_impl {
                     if !crate::compatibility::use_exclusion() {
                         return Ok(());
                     }
-                    let affinity = if exclude_from_capture {
+                    let affinity = if exclude_from_capture && !super::include_in_capture() {
                         WDA_EXCLUDEFROMCAPTURE
                     } else {
                         windows::Win32::UI::WindowsAndMessaging::WDA_NONE
@@ -160,6 +189,7 @@ mod win_impl {
             WindowRectInfo {
                 found: false,
                 is_foreground: true,
+                background: Background::Covered,
                 x: 0,
                 y: 0,
                 width: w,
@@ -167,6 +197,116 @@ mod win_impl {
                 window_title: "Desktop Preview".to_string(),
             }
         }
+    }
+
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+
+    unsafe fn cloaked(hwnd: HWND) -> bool {
+        let mut flags = 0u32;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut flags as *mut u32).cast(), 4).is_ok()
+            && flags != 0
+    }
+
+    fn overlaps(a: &RECT, b: &RECT) -> bool {
+        a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+    }
+
+    // Inspect only windows above the game. Extended bounds exclude invisible
+    // resize borders on snapped windows and work with negative monitor origins.
+    unsafe fn background(game: HWND, client: RECT) -> Background {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        if cloaked(game) {
+            return Background::Covered;
+        }
+        let mut above = game.0;
+        let mut state = Background::Uncovered;
+        for _ in 0..512 {
+            above = wm::GetWindow(above, wm::GW_HWNDPREV);
+            if above.is_null() {
+                return state;
+            }
+            if wm::IsWindowVisible(above) == 0 || wm::IsIconic(above) != 0 {
+                continue;
+            }
+            let mut pid = 0;
+            wm::GetWindowThreadProcessId(above, &mut pid);
+            if pid == std::process::id() {
+                continue;
+            }
+            let mut bounds = RECT::default();
+            let hwnd = HWND(above);
+            // The common side-by-side case needs no compositor queries for
+            // windows that are entirely outside the client, even with borders.
+            if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut bounds).is_err()
+                || !overlaps(&client, &bounds)
+            {
+                continue;
+            }
+            let mut frame = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut frame as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+                && !overlaps(&client, &frame)
+            {
+                continue;
+            }
+            if cloaked(hwnd) {
+                continue;
+            }
+            let mut name = [0u16; 96];
+            let n = GetClassNameW(hwnd, &mut name) as usize;
+            let class = &name[..n];
+            if class
+                .iter()
+                .copied()
+                .eq("Microsoft-Windows-SnipperCaptureForm".encode_utf16())
+                || class
+                    .iter()
+                    .copied()
+                    .eq("ScreenClippingHost".encode_utf16())
+                || class
+                    .iter()
+                    .copied()
+                    .eq("Microsoft-Windows-SnipperToolbar".encode_utf16())
+            {
+                state = Background::Snipping;
+                continue;
+            }
+            let style = wm::GetWindowLongPtrW(above, wm::GWL_EXSTYLE) as u32;
+            let passthrough = wm::WS_EX_TRANSPARENT | wm::WS_EX_LAYERED;
+            if style & passthrough == passthrough {
+                continue;
+            }
+            return Background::Covered;
+        }
+        Background::Covered
+    }
+
+    #[test]
+    fn snapped_neighbors_do_not_cover_a_client_on_the_left_monitor() {
+        let game = RECT {
+            left: -1280,
+            top: 20,
+            right: 0,
+            bottom: 740,
+        };
+        let mut neighbor = RECT {
+            left: 0,
+            top: 20,
+            right: 1000,
+            bottom: 740,
+        };
+        assert!(!overlaps(&game, &neighbor));
+        neighbor.left = -10;
+        assert!(overlaps(&game, &neighbor));
+        neighbor.top = 740;
+        assert!(!overlaps(&game, &neighbor));
     }
 
     struct SearchCtx {
@@ -263,6 +403,19 @@ mod win_impl {
                     return WindowRectInfo {
                         found: true,
                         is_foreground: is_fg,
+                        background: if is_fg {
+                            Background::Covered
+                        } else {
+                            background(
+                                hwnd,
+                                RECT {
+                                    left: top_left.x,
+                                    top: top_left.y,
+                                    right: top_left.x + w,
+                                    bottom: top_left.y + h,
+                                },
+                            )
+                        },
                         x: top_left.x,
                         y: top_left.y,
                         width: w,
@@ -304,6 +457,7 @@ pub fn find_diablo_window(overlay_raw_hwnd: Option<isize>) -> WindowRectInfo {
         WindowRectInfo {
             found: false,
             is_foreground: true,
+            background: Background::Covered,
             x: 0,
             y: 0,
             width: 1920,
@@ -323,6 +477,7 @@ pub fn primary_screen_rect() -> WindowRectInfo {
         WindowRectInfo {
             found: false,
             is_foreground: true,
+            background: Background::Covered,
             x: 0,
             y: 0,
             width: 1920,

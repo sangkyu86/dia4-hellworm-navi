@@ -1,7 +1,29 @@
 use flate2::{write::ZlibEncoder, Compression};
 use std::{env, fs, io, path::Path};
 
+#[path = "src/grid_samples.rs"]
+mod grid_samples;
+
+// Compute the exact search planes once per build. The fine plane is byte
+// addressed so Windows can page in only the neighborhoods being verified.
+fn hud_planes(out: &Path, id: &str, path: &str) {
+    let img = image::open(path)
+        .expect("valid D4Guides preview")
+        .into_rgba8();
+    for width in [300, 600] {
+        let height = (width as f32 * img.height() as f32 / img.width() as f32).round() as usize;
+        let (values, _) = grid_samples::sample::<false>(&img, width, height);
+        let bytes: Vec<u8> = if width == 300 {
+            values.into_iter().flat_map(f32::to_le_bytes).collect()
+        } else {
+            values.into_iter().map(|x| x.round() as u8).collect()
+        };
+        fs::write(out.join(format!("{id}-{width}.bin")), bytes).unwrap();
+    }
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/grid_samples.rs");
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
         println!("cargo:rerun-if-changed=src/correlation.cpp");
         let mut kernel = cc::Build::new();
@@ -33,14 +55,27 @@ fn main() {
         .unwrap()
         .iter()
         .map(|r| r["id"].as_str().unwrap());
+    let mut atlas = String::from("match id {\n");
     let mut previews = String::from("match id {\n");
     for id in ids.chain(std::iter::once("sanctuary")) {
         let file = format!("resources/previews/{id}.webp");
         println!("cargo:rerun-if-changed={file}");
+        if id != "sanctuary" {
+            hud_planes(Path::new(&out), id, &file);
+            atlas.push_str(&format!(
+                r#"{id:?} => Some((
+                include_bytes!(concat!(env!("OUT_DIR"), "/{id}-300.bin")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/{id}-600.bin")).as_slice(),
+            )),
+"#
+            ));
+        }
         previews.push_str(&format!(
             "{id:?} => Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{file}\"))),\n"
         ));
     }
+    atlas.push_str("_ => None }");
+    fs::write(Path::new(&out).join("hud_planes.rs"), atlas).unwrap();
     previews.push_str("_ => None }");
     fs::write(Path::new(&out).join("previews.rs"), previews).unwrap();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

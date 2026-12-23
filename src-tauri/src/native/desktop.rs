@@ -345,6 +345,8 @@ mod tests {
                     sanctuary: false,
                     hide_extra: false,
                     compatibility: false,
+                    hide_boss: false,
+                    hotkeys: crate::native::hotkeys::DEFAULT,
                 },
                 renderer: Renderer::default(),
                 layer,
@@ -370,6 +372,24 @@ mod tests {
                 GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT,
                 0
             );
+            let mut notice = crate::native::boss::Notice::default();
+            let spawn = 1_797_854_400;
+            notice.update(&game.window, spawn - 300).unwrap();
+            let alert = FindWindowW(
+                wide(MAP_CLASS).as_ptr(),
+                wide("Diablo IV 월드보스 알림").as_ptr(),
+            );
+            assert!(!alert.is_null() && IsWindowVisible(alert) != 0);
+            let flags = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+            assert_eq!(GetWindowLongPtrW(alert, GWL_EXSTYLE) as u32 & flags, flags);
+            notice.hide();
+            notice.update(&game.window, spawn - 299).unwrap();
+            assert_eq!(IsWindowVisible(alert), 0);
+            notice.update(&game.window, spawn - 240).unwrap();
+            assert_ne!(IsWindowVisible(alert), 0);
+            notice.update(&game.window, spawn - 236).unwrap();
+            assert_eq!(IsWindowVisible(alert), 0);
+            drop(notice);
             ui.toggle_panel().unwrap();
             assert!(ui.open && ui.panel.height() >= 140);
             assert_eq!(
@@ -396,11 +416,47 @@ mod tests {
             assert_eq!(ui.health.repairs, 1);
             ui.toggle_visible().unwrap();
             game.window.is_foreground = false;
+            game.window.background = dia4_overlay_lib::overlay::Background::Uncovered;
+            game.screen_state = "in_game".into();
+            game.minimap = Some(dia4_overlay_lib::worker::AutoMiniMatch {
+                route_id: ui.atlas.routes[2].id.clone(),
+                confidence: 0.9,
+                player_x: 0.5,
+                player_y: 0.45,
+                minimap_rect: dia4_overlay_lib::vision::NormRect {
+                    x: 0.75,
+                    y: 0.1,
+                    width: 0.125,
+                    height: 0.25,
+                },
+                view_span_x: 0.4,
+                view_span_y: 0.4,
+            });
+            ui.frame(game.clone());
+            ui.draw().unwrap();
+            assert_ne!(IsWindowVisible(ui.layer), 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            if dia4_overlay_lib::compatibility::use_exclusion() {
+                for expected in [WDA_NONE, WDA_EXCLUDEFROMCAPTURE] {
+                    ui.action(panel::CAPTURE, 0).unwrap();
+                    for handle in [ui.layer, hwnd] {
+                        let mut affinity = u32::MAX;
+                        assert_ne!(GetWindowDisplayAffinity(handle, &mut affinity), 0);
+                        assert_eq!(affinity, expected);
+                        assert_ne!(
+                            GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT,
+                            0
+                        );
+                    }
+                }
+            }
+            game.window.background = dia4_overlay_lib::overlay::Background::Covered;
             ui.frame(game);
             ui.draw().unwrap();
             ui.check_windows().unwrap();
             assert_eq!(IsWindowVisible(hwnd), 0);
             assert_eq!(ui.health.repairs, 1);
+            assert_eq!(IsWindowVisible(ui.layer), 0);
             DestroyWindow(ui.layer);
         }
     }

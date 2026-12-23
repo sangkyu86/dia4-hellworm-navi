@@ -111,7 +111,7 @@ pub(super) fn recover(hud: &RgbaImage, old: &MiniLock) -> Option<MiniLock> {
         .or_else(|| atlas::recover_masked(hud, old))
 }
 
-pub(super) fn find(hud: &RgbaImage, cancelled: impl Fn() -> bool) -> Option<MiniLock> {
+pub(super) fn find(hud: &RgbaImage, cancelled: impl Fn() -> bool + Sync) -> Option<MiniLock> {
     // The larger context covers HUD patches crossing a regional map edge.
     if let Some(m) = atlas::find(hud, &cancelled) {
         return Some(m);

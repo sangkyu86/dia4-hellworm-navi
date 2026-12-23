@@ -93,17 +93,32 @@ pub struct Options {
     pub hide_extra: bool,
     #[serde(default)]
     pub compatibility: bool,
+    #[serde(default)]
+    pub hide_boss: bool,
+    #[serde(default = "default_keys")]
+    pub hotkeys: [u8; 2],
 }
 
+fn default_keys() -> [u8; 2] {
+    super::hotkeys::DEFAULT
+}
 impl Options {
     pub fn load() -> Self {
         dia4_overlay_lib::data_dir()
             .and_then(|p| fs::read(p.join("display.json")).ok())
-            .and_then(|data| serde_json::from_slice(&data).ok())
+            .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
+            .map(|mut o| {
+                if !super::hotkeys::valid(o.hotkeys) {
+                    o.hotkeys = default_keys();
+                }
+                o
+            })
             .unwrap_or(Self {
                 sanctuary: false,
                 hide_extra: false,
                 compatibility: false,
+                hide_boss: false,
+                hotkeys: default_keys(),
             })
     }
     pub fn save(&self) -> io::Result<()> {

@@ -171,55 +171,17 @@ pub fn image_to_grid(img: &RgbaImage, gw: usize, gh_override: Option<usize>) -> 
         .unwrap_or_else(|| ((gw as f32) * (ih as f32) / (iw.max(1) as f32)).round() as usize)
         .max(4);
     #[cfg(target_arch = "x86_64")]
-    if let Some(g) = correlation::grid(img, gw, gh) {
+    if let Some(g) = correlation::grid::<false>(img, gw, gh) {
         return g;
     }
     scalar_grid(img, gw, gh)
 }
 
-fn scalar_grid(img: &RgbaImage, gw: usize, gh: usize) -> Grid {
-    let iw = img.width() as usize;
-    let ih = img.height() as usize;
-    let raw = img.as_raw();
-    let mut v = vec![0.0f32; gw * gh];
-    let mut m = vec![0.0f32; gw * gh];
+#[path = "grid_samples.rs"]
+mod grid_samples;
 
-    for gy in 0..gh {
-        let y0 = gy * ih / gh;
-        let y1 = ((gy + 1) * ih / gh).max(y0 + 1).min(ih);
-        let sy = ((y1 - y0) / 4).max(1);
-        for gx in 0..gw {
-            let x0 = gx * iw / gw;
-            let x1 = ((gx + 1) * iw / gw).max(x0 + 1).min(iw);
-            let sx = ((x1 - x0) / 4).max(1);
-            let mut sum = 0.0f32;
-            let mut n = 0usize;
-            let mut good = 0usize;
-            let mut y = y0;
-            while y < y1 {
-                let mut x = x0;
-                while x < x1 {
-                    let i = (y * iw + x) * 4;
-                    let r = raw[i] as f32;
-                    let g = raw[i + 1] as f32;
-                    let b = raw[i + 2] as f32;
-                    let l = 0.299 * r + 0.587 * g + 0.114 * b;
-                    let mx = raw[i].max(raw[i + 1]).max(raw[i + 2]) as u16;
-                    let mn = raw[i].min(raw[i + 1]).min(raw[i + 2]) as u16;
-                    // For 8-bit channels (max-min)/max > 0.62 iff 50*min < 19*max.
-                    let saturated = 50 * mn < 19 * mx;
-                    sum += l;
-                    n += 1;
-                    good += ((l >= 9.) & (l <= 232.) & ((l <= 70.) | !saturated)) as usize;
-                    x += sx;
-                }
-                y += sy;
-            }
-            let idx = gy * gw + gx;
-            v[idx] = sum / n.max(1) as f32;
-            m[idx] = if good * 10 >= n * 6 { 1.0 } else { 0.0 };
-        }
-    }
+fn scalar_grid(img: &RgbaImage, gw: usize, gh: usize) -> Grid {
+    let (v, m) = grid_samples::sample::<false>(img, gw, gh);
     Grid { w: gw, h: gh, v, m }
 }
 
@@ -1197,7 +1159,20 @@ fn minimap_patch(mm_img: &RgbaImage, pw: usize) -> Grid {
 }
 
 fn masked_patch(mm_img: &RgbaImage, pw: usize, inner: f32) -> Grid {
-    let mut g = image_to_grid(mm_img, pw, Some(pw));
+    mask_ring(image_to_grid(mm_img, pw, Some(pw)), inner)
+}
+
+fn clean_hud_patch(hud: &RgbaImage, size: usize, inner: f32) -> Grid {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(g) = correlation::grid::<true>(hud, size, size) {
+        return mask_ring(g, inner);
+    }
+    let (v, m) = grid_samples::sample::<true>(hud, size, size);
+    mask_ring(Grid { w: size, h: size, v, m }, inner)
+}
+
+fn mask_ring(mut g: Grid, inner: f32) -> Grid {
+    let pw = g.w;
     let c = pw as f32 * 0.5;
     let r_out = pw as f32 * 0.44;
     let r_in = (pw as f32 * inner).max(1.5);

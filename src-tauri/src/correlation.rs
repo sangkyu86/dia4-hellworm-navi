@@ -17,6 +17,7 @@ unsafe extern "C" {
         rows: i32,
         values: *mut f32,
         valid: *mut f32,
+        clean: i32,
     );
     fn world_correlation(
         screen: *const f32,
@@ -53,7 +54,11 @@ pub(super) fn available() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
 }
 
-pub(super) fn grid(img: &image::RgbaImage, cols: usize, rows: usize) -> Option<Grid> {
+pub(super) fn grid<const CLEAN: bool>(
+    img: &image::RgbaImage,
+    cols: usize,
+    rows: usize,
+) -> Option<Grid> {
     let (w, h) = img.dimensions();
     if !available()
         || cols < 8
@@ -82,6 +87,7 @@ pub(super) fn grid(img: &image::RgbaImage, cols: usize, rows: usize) -> Option<G
             rows as i32,
             g.v.as_mut_ptr(),
             g.m.as_mut_ptr(),
+            CLEAN as i32,
         );
     }
     Some(g)
@@ -372,7 +378,11 @@ mod tests {
             image::Rgba(word.to_le_bytes())
         });
         for (cols, rows) in [(8, 4), (48, 27), (129, 73), (177, 182), (379, 217)] {
-            let fast = grid(&img, cols, rows).unwrap();
+            let clean = grid::<true>(&img, cols, rows).unwrap();
+            let (v, m) = crate::automatch::grid_samples::sample::<true>(&img, cols, rows);
+            assert_eq!(clean.m, m);
+            assert!(clean.v.iter().zip(v).all(|(a, b)| (a - b).abs() < 0.001));
+            let fast = grid::<false>(&img, cols, rows).unwrap();
             let slow = crate::automatch::scalar_grid(&img, cols, rows);
             assert_eq!(fast.m, slow.m);
             assert!(fast

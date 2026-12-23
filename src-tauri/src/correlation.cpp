@@ -5,7 +5,8 @@
 
 // Eight independent cell averages. The last group overlaps its predecessor
 // when the grid width is not a multiple of eight.
-extern "C" void rgba_grid(const unsigned char* rgba, int width, int height,
+template<bool Clean>
+static void grid_impl(const unsigned char* rgba, int width, int height,
                            int cols, int rows, float* values, float* valid) {
     const auto byte = _mm256_set1_epi32(255);
     const auto one = _mm256_set1_ps(1.f);
@@ -47,21 +48,36 @@ extern "C" void rgba_grid(const unsigned char* rgba, int width, int height,
                     const auto green = _mm256_mul_ps(_mm256_cvtepi32_ps(g),_mm256_set1_ps(.587f));
                     const auto blue = _mm256_mul_ps(_mm256_cvtepi32_ps(b),_mm256_set1_ps(.114f));
                     const auto luma = _mm256_add_ps(_mm256_add_ps(red,green),blue);
-                    sum = _mm256_add_ps(sum,luma);
                     const auto range = _mm256_and_ps(_mm256_cmp_ps(luma,_mm256_set1_ps(9.f),_CMP_GE_OQ),
                                                      _mm256_cmp_ps(luma,_mm256_set1_ps(232.f),_CMP_LE_OQ));
                     const auto icon = _mm256_and_ps(_mm256_castsi256_ps(saturated),
                                                      _mm256_cmp_ps(luma,_mm256_set1_ps(70.f),_CMP_GT_OQ));
-                    good = _mm256_sub_epi32(good,_mm256_castps_si256(_mm256_andnot_ps(icon,range)));
+                    auto keep = _mm256_castps_si256(_mm256_andnot_ps(icon,range));
+                    if (Clean) {
+                        const auto bright = _mm256_cmpgt_epi32(hi,_mm256_set1_epi32(221));
+                        const auto marker = _mm256_and_si256(
+                            _mm256_cmpgt_epi32(hi,_mm256_set1_epi32(134)),
+                            _mm256_cmpgt_epi32(_mm256_sub_epi32(hi,lo),_mm256_set1_epi32(89)));
+                        keep = _mm256_andnot_si256(_mm256_or_si256(bright,marker),keep);
+                    }
+                    sum = _mm256_add_ps(sum,Clean ? _mm256_and_ps(luma,_mm256_castsi256_ps(keep)) : luma);
+                    good = _mm256_sub_epi32(good,keep);
                 }
             }
             const auto n = _mm256_mullo_epi32(length,_mm256_set1_epi32((end_y-begin_y+dy-1)/dy));
             const auto bad = _mm256_cmpgt_epi32(_mm256_mullo_epi32(n,_mm256_set1_epi32(3)),
                                                  _mm256_mullo_epi32(good,_mm256_set1_epi32(5)));
-            _mm256_storeu_ps(values+row*cols+start,_mm256_div_ps(sum,_mm256_cvtepi32_ps(n)));
+            const auto divisor = Clean ? _mm256_max_epi32(good,_mm256_set1_epi32(1)) : n;
+            _mm256_storeu_ps(values+row*cols+start,_mm256_div_ps(sum,_mm256_cvtepi32_ps(divisor)));
             _mm256_storeu_ps(valid+row*cols+start,_mm256_andnot_ps(_mm256_castsi256_ps(bad),one));
         }
     }
+}
+
+extern "C" void rgba_grid(const unsigned char* rgba, int width, int height,
+                           int cols, int rows, float* values, float* valid, int clean) {
+    if (clean) grid_impl<true>(rgba,width,height,cols,rows,values,valid);
+    else grid_impl<false>(rgba,width,height,cols,rows,values,valid);
 }
 
 static float sum8(__m256 v) {

@@ -24,6 +24,15 @@ fn tracking_layout(win: &WindowRectInfo, attached: bool) -> (i32, i32, bool) {
     (win.width, win.height, attached)
 }
 
+fn hold_for_snip(win: &WindowRectInfo, bars: (u32, u32), last: Option<&AutoVisionEvent>) -> bool {
+    win.background == crate::overlay::Background::Snipping && last.is_some_and(|event| {
+        let prior = &event.window;
+        prior.can_track() && prior.x == win.x && prior.width == win.width
+            && prior.y == win.y + bars.0 as i32
+            && prior.height == win.height - (bars.0 + bars.1) as i32
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoConfig {
@@ -296,6 +305,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
     let mut tracked_rect: Option<NormRect> = None;
     let mut last_full_capture = long_ago;
     let mut last_probe = long_ago;
+    let mut probe_after_loss = false;
     let mut last_event = None;
     let mut last_pin = None;
     let mut last_client = None;
@@ -324,7 +334,14 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             primary_screen_rect()
         };
 
-        let active = cfg.enabled && (!cfg.attach_to_diablo || (win.found && win.is_foreground));
+        // The snipping surface contains a frozen/dimmed desktop. Keep the
+        // previous display while selecting, but never register those pixels.
+        if was_active && cfg.enabled && cfg.visible && !route_changed && cfg.attach_to_diablo
+            && hold_for_snip(&win, bars, last_event.as_ref()) {
+            std::thread::park_timeout(Duration::from_millis(100));
+            continue;
+        }
+        let active = cfg.enabled && (!cfg.attach_to_diablo || win.can_track());
         let client = tracking_layout(&win, cfg.attach_to_diablo);
         let layout_changed = last_client != Some(client);
         let pin = cfg.manual_route_id.as_deref().and_then(automatch::route_index);
@@ -362,7 +379,8 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         let tracked_once = tracked_rect.is_some();
         let mut fast_rect = tracked_rect.take().filter(|_| standard || last_full_capture.elapsed() < check_after);
         if tracked_once && fast_rect.is_none() { first_view_check = false; }
-        let probe_due = last_probe.elapsed() >= HUD_RECHECK;
+        let probe_due = last_probe.elapsed() >= HUD_RECHECK || probe_after_loss;
+        probe_after_loss = false;
         let mut ev = AutoVisionEvent {
             pinned_route_id: pin.or(selection.automatic).map(|i: usize| automatch::templates()[i].id.clone()),
             window: win.clone(),
@@ -390,7 +408,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
             } else if !win.found {
                 "Diablo IV 창을 찾는 중".into()
             } else {
-                "Diablo IV가 활성 창이 아님".into()
+                "Diablo IV 창이 가려졌거나 최소화됨".into()
             };
             if cfg.visible { ev.publish(&send,&mut last_event); }
             std::thread::park_timeout(Duration::from_millis(500));
@@ -606,6 +624,13 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
                 let found = tracker.resume(patch, before_tab.take())
                     .or_else(|| tracker.locate(patch, &corrections));
                 if let Some((m, source)) = found {
+                    // A newly opened Tab replaces the HUD entirely. Probe the
+                    // next frame early instead of waiting for the 150ms cycle.
+                    if matches!(source, automatch::MiniSource::Held) && !probe_due
+                        && cfg.visible && fast_rect.is_some() && !crate::resources::light()
+                        && last_probe.elapsed() >= Duration::from_millis(45) {
+                        probe_after_loss = true;
+                    }
                     if !matches!(source, automatch::MiniSource::Held) {
                         selection.hud = Some((m.route_idx, tick_start));
                     }
@@ -635,7 +660,7 @@ fn run(shared: Arc<WorkerShared>, cache: Option<PathBuf>, send: impl Fn(AutoVisi
         ev.pinned_route_id = pin.or(selection.automatic).map(|idx| automatch::templates()[idx].id.clone());
         if cfg.attach_to_diablo && (ev.world_map.is_some() || ev.minimap.is_some()) {
             let now = find_diablo_window(Some(overlay_hwnd));
-            if !now.found || !now.is_foreground ||
+            if !now.can_track() ||
                 (now.x, now.y, now.width, now.height) != (win.x, win.y, win.width, win.height) {
                 // Do not spin on repeated rejected captures during a drag.
                 if let Some(wait) = MINIMAP_TICK.checked_sub(tick_start.elapsed()) {
@@ -703,7 +728,7 @@ mod dungeon_tests {
     #[test]
     fn unchanged_minimap_skips_publication_but_movement_and_hiding_do_not() {
         let mut event = AutoVisionEvent {
-            window: WindowRectInfo { found:true,is_foreground:true,x:0,y:0,width:1000,height:600,window_title:"Diablo IV".into() },
+            window: WindowRectInfo { found:true,is_foreground:true,background:Default::default(),x:0,y:0,width:1000,height:600,window_title:"Diablo IV".into() },
             pinned_route_id:Some("route".into()),screen_state:"in_game".into(),world_map:None,
             minimap:Some(AutoMiniMatch { route_id:"route".into(), confidence:0.82, player_x:0.2,
                 player_y:0.3,minimap_rect:NormRect { x:0.8,y:0.02,width:0.15,height:0.15 },
@@ -727,6 +752,15 @@ mod dungeon_tests {
         let mut lost_focus = initial.clone();
         lost_focus.window.is_foreground = false;
         assert!(!initial.same_display(&lost_focus));
+        let mut snip = lost_focus.window;
+        assert!(!hold_for_snip(&snip, (0,0), Some(&initial)));
+        snip.background = crate::overlay::Background::Snipping;
+        snip.y -= 16;
+        snip.height += 33;
+        assert!(hold_for_snip(&snip, (16,17), Some(&initial)));
+        assert!(!hold_for_snip(&snip, (16,17), None));
+        snip.x += 1;
+        assert!(!hold_for_snip(&snip, (16,17), Some(&initial)));
     }
 
     #[test]

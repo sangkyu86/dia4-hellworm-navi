@@ -10,12 +10,13 @@ fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() 
     let atlas = Atlas::load().unwrap();
     let route = &atlas.routes[0];
     let opts: Options = serde_json::from_str(r#"{"sanctuary":false}"#).unwrap();
-    assert!(!opts.hide_extra && !opts.compatibility);
+    assert!(!opts.hide_boss && !opts.hide_extra && !opts.compatibility);
     let mut event = AutoVisionEvent {
         pinned_route_id: Some(route.id.clone()),
         window: WindowRectInfo {
             found: true,
             is_foreground: true,
+            background: Default::default(),
             x: -1800,
             y: 50,
             width: 1600,
@@ -72,6 +73,10 @@ fn worker_frames_place_the_hud_in_client_pixels_and_hide_it_on_dungeon_events() 
     );
     assert!(scene(&event).is_some());
     event.window.is_foreground = false;
+    assert!(scene(&event).is_none());
+    event.window.background = dia4_overlay_lib::overlay::Background::Uncovered;
+    assert!(scene(&event).is_some());
+    event.window.background = dia4_overlay_lib::overlay::Background::Snipping;
     assert!(scene(&event).is_none());
     event.window.found = false;
     event.window.is_foreground = true;
@@ -206,10 +211,13 @@ fn extra_toggle_only_removes_teal_sites_and_survives_reload() {
                     sanctuary: all,
                     hide_extra: !visible,
                     compatibility: all,
+                    hide_boss: !visible,
+                    hotkeys: crate::native::hotkeys::DEFAULT,
                 };
                 let loaded: Options =
                     serde_json::from_slice(&serde_json::to_vec(&opts).unwrap()).unwrap();
                 assert_eq!(loaded.compatibility, all);
+                assert_eq!(loaded.hide_boss, !visible);
                 let scene = Scene {
                     bounds: Bounds {
                         x: 0,

@@ -72,7 +72,7 @@ impl TabTerrain {
             return None;
         }
         // Exclude overlapping portals, party icons and the player marker.
-        let patch = masked_patch(hud, size, 0.18);
+        let patch = clean_hud_patch(hud, size, 0.18);
         self.scan_patch(&patch, centre, exclude)
     }
 
@@ -211,7 +211,7 @@ impl TabTerrain {
         }
 
         let (l, t, w, h) = self.rect;
-        let mut patch = minimap_patch(hud, 12);
+        let mut patch = clean_hud_patch(hud, 12, 0.10);
         for (i, m) in patch.m.iter_mut().enumerate() {
             if (4..8).contains(&(i % 12)) && (4..8).contains(&(i / 12)) {
                 *m = 0.;
@@ -332,7 +332,7 @@ impl TabTerrain {
                     continue;
                 }
                 let (raw, patch) = patches.entry(size).or_insert_with(|| {
-                    let raw = masked_patch(hud, size, 0.18);
+                    let raw = clean_hud_patch(hud, size, 0.18);
                     let patch = high_pass(&raw, 2);
                     (raw, patch)
                 });
@@ -569,10 +569,16 @@ mod tests {
                 }
             }
         }
-        assert!(
-            tab.verify(&marked, &m).is_none(),
-            "fixture must exercise icon masking"
-        );
+        let direct = tab
+            .verify(&marked, &m)
+            .expect("ignore icons during sampling");
+        assert_eq!((direct.cx, direct.cy), (m.cx, m.cy));
+        let size = (m.span_x * tab.rect.2).round() as usize;
+        let masked = icon_masked_patch(&marked, size).expect("fallback icon mask");
+        let fallback = tab
+            .scan_patch(&masked, Some(((m.cx, m.cy), 3)), None)
+            .unwrap();
+        assert_eq!((fallback.cx, fallback.cy), (m.cx, m.cy));
         let recovered = tab
             .verify_tracked(&marked, &m)
             .expect("visible terrain around gold icons");

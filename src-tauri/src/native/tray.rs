@@ -100,19 +100,24 @@ unsafe fn menu_anchor(hwnd: HWND, packed: LPARAM) -> POINT {
     point
 }
 
-pub(super) unsafe fn context_menu(hwnd: HWND, anchor: LPARAM, visible: bool) -> u16 {
+pub(super) unsafe fn context_menu(hwnd: HWND, anchor: LPARAM, visible: bool, keys: [u8; 2]) -> u16 {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return 0;
     }
-    let visibility = if visible {
-        w!("오버레이 숨기기\tF8")
-    } else {
-        w!("오버레이 표시\tF8")
-    };
+    let visibility = super::wide(&format!(
+        "오버레이 {}\t{}",
+        if visible { "숨기기" } else { "표시" },
+        super::hotkeys::label(keys[0])
+    ));
+    let settings = super::wide(&format!("설정\t{}", super::hotkeys::label(keys[1])));
     let items = [
-        (panel::HIDE, visibility),
-        (panel::OPEN, w!("설정\tF9")),
+        (panel::HIDE, visibility.as_ptr()),
+        (panel::OPEN, settings.as_ptr()),
+        (
+            panel::CAPTURE,
+            w!("스크린샷·녹화에 오버레이 포함 (이번 실행)"),
+        ),
         (panel::RESTORE, w!("오버레이 복구")),
         (panel::DIAG, w!("진단 정보 복사")),
         (panel::ASK_EXIT, w!("프로그램 종료")),
@@ -122,6 +127,13 @@ pub(super) unsafe fn context_menu(hwnd: HWND, anchor: LPARAM, visible: bool) -> 
         .into_iter()
         .all(|(id, label)| AppendMenuW(menu, MF_STRING, id as usize, label) != 0)
     {
+        let supported = dia4_overlay_lib::compatibility::use_exclusion();
+        if super::overlay::include_in_capture() || !supported {
+            CheckMenuItem(menu, panel::CAPTURE as u32, MF_BYCOMMAND | MF_CHECKED);
+        }
+        if !supported {
+            EnableMenuItem(menu, panel::CAPTURE as u32, MF_BYCOMMAND | MF_GRAYED);
+        }
         let pos = menu_anchor(hwnd, anchor);
         SetForegroundWindow(GetAncestor(hwnd, GA_ROOT));
         command = TrackPopupMenuEx(

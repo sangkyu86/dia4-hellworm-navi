@@ -1,6 +1,6 @@
 [package]
 name = "dia4-overlay"
-version = "0.1.9"
+version = "0.1.10"
 description = "Zero-intrusion Diablo IV Hellworm Farming Route & Spawn Overlay"
 authors = ["dia4-tools"]
 edition = "2021"
@@ -26,6 +26,7 @@ opt-level = "z"
 opt-level = 3
 
 [build-dependencies]
+image = { version = "0.25", default-features = false, features = ["webp"] }
 cc = "1"
 tauri-winres = "0.3"
 flate2 = "1"

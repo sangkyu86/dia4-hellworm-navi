@@ -1,9 +1,11 @@
+mod boss;
 mod canvas;
 mod data;
 mod desktop;
 mod diagnostics;
 mod dpi;
 mod instance;
+mod hotkeys;
 mod map;
 mod panel;
 mod panel_fallback;
@@ -98,10 +100,10 @@ fn window(
     }
 }
 
-fn create_layer() -> io::Result<HWND> {
+fn create_layer(title: &str) -> io::Result<HWND> {
     let hwnd = window(
         MAP_CLASS,
-        MAP_TITLE,
+        title,
         WS_POPUP,
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         null_mut(),
@@ -171,7 +173,7 @@ impl Interface {
         }
         if e.window.found
             && (!self.event.window.found
-                || (e.window.is_foreground && !self.event.window.is_foreground))
+                || (e.window.can_track() && !self.event.window.can_track()))
         {
             self.health.raise = true;
         }
@@ -235,7 +237,7 @@ impl Interface {
             "호환성 설정 변경 · 프로그램을 종료한 뒤 다시 실행하세요"
         } else if self.open
             && !standalone
-            && (overlay::capture_warning() || !compatibility::use_exclusion())
+            && (overlay::include_in_capture() || overlay::capture_warning() || !compatibility::use_exclusion())
         {
             "캡처 제외 꺼짐 · 화면 녹화에 표시될 수 있음"
         } else if standalone {
@@ -274,14 +276,14 @@ impl Interface {
         };
         self.panel.update(
             area,
-            self.visible && (standalone || self.open || win.is_foreground),
+            self.visible && (standalone || self.open || win.can_track()),
             self.open,
             true,
             &text,
             choice,
             &self.opts,
         );
-        if !standalone && self.visible && (self.open || win.is_foreground) && self.health.raise {
+        if !standalone && self.visible && (self.open || win.can_track()) && self.health.raise {
             unsafe {
                 if expected {
                     raise(self.layer);
@@ -311,7 +313,7 @@ impl Interface {
         self.panel.invalidate();
         self.health.map_expected = false;
         self.renderer = Renderer::default();
-        match create_layer() {
+        match create_layer(MAP_TITLE) {
             Ok(layer) => {
                 let old = mem::replace(&mut self.layer, layer);
                 unsafe {
@@ -330,14 +332,14 @@ impl Interface {
     fn check_windows(&mut self) -> io::Result<()> {
         let hwnd = self.panel.hwnd;
         let before = self.health.keys;
-        for (i, key) in [VK_F8, VK_F9].into_iter().enumerate() {
+        for (i, key) in self.opts.hotkeys.into_iter().enumerate() {
             if !self.health.keys[i] {
                 self.health.keys[i] =
-                    unsafe { RegisterHotKey(hwnd, 8 + i as i32, MOD_NOREPEAT, key as u32) != 0 };
+                    hotkeys::register(hwnd,key);
             }
         }
         let w = &self.event.window;
-        let active = w.found && self.visible && (w.is_foreground || self.open);
+        let active = w.found && self.visible && (w.can_track() || self.open);
         let lost = |window| unsafe {
             IsWindowVisible(window) == 0
                 || GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
@@ -457,13 +459,27 @@ impl Interface {
         }
         Ok(())
     }
+    fn refresh_capture(&mut self) {
+        for (window, passthrough) in [(self.layer,true), (self.panel.hwnd,!self.open)] {
+            if window == self.panel.hwnd && !self.event.window.found { continue; }
+            if let Err(error) = overlay::apply_overlay_flags(window as isize, passthrough, true) {
+                self.health.fault = Some(error);
+            }
+        }
+    }
+
     fn action(&mut self, id: u16, value: isize) -> io::Result<bool> {
         let id = if id == panel::TRAY_MENU {
-            unsafe { tray::context_menu(self.panel.hwnd, value, self.visible) }
+            unsafe { tray::context_menu(self.panel.hwnd, value, self.visible,self.opts.hotkeys) }
         } else {
             id
         };
         match id {
+            panel::CAPTURE if compatibility::use_exclusion() => {
+                overlay::set_include_in_capture(!overlay::include_in_capture());
+                self.refresh_capture();
+                self.draw()?;
+            }
             panel::DIAG => {
                 let copied = diagnostics::copy(self.panel.hwnd, &self.diagnostics());
                 let message = if copied {
@@ -489,6 +505,10 @@ impl Interface {
             }
             panel::READY => {
                 self.panel.ready();
+                self.draw()?;
+            }
+            panel::KEYS if self.open && self.visible && (0..=2).contains(&value) => {
+                self.edit_keys(value as usize);
                 self.draw()?;
             }
             panel::OPEN => self.set_panel_open(true)?,
@@ -530,6 +550,11 @@ impl Interface {
                 if self.settings_warning {
                     self.opts.compatibility = old;
                 }
+                self.draw()?;
+            }
+            panel::BOSS if self.open && self.visible && (0..=1).contains(&value) => {
+                self.opts.hide_boss = value == 0;
+                self.settings_warning = self.opts.save().is_err();
                 self.draw()?;
             }
             panel::EXTRA if self.open && self.visible && (0..=1).contains(&value) => {
@@ -578,7 +603,7 @@ fn run_app(check_only: bool) -> io::Result<()> {
         startup::record("windows");
         register(MAP_CLASS, Some(DefWindowProcW), null_mut())?;
         register("Dia4NativePanel", Some(panel::proc), null_mut())?;
-        let layer = create_layer()?;
+        let layer = create_layer(MAP_TITLE)?;
         startup::record("panel");
         let panel = Panel::new(&atlas)?;
         let hwnd = panel.hwnd;
@@ -597,11 +622,10 @@ fn run_app(check_only: bool) -> io::Result<()> {
             startup::record("check complete");
             return Ok(());
         }
-        let f8 = RegisterHotKey(hwnd, 8, MOD_NOREPEAT, VK_F8 as u32) != 0;
-        let f9 = RegisterHotKey(hwnd, 9, MOD_NOREPEAT, VK_F9 as u32) != 0;
+        let [f8,f9] = opts.hotkeys.map(|key|hotkeys::register(hwnd,key));
         overlay::apply_overlay_flags(hwnd as isize, f9, true).map_err(io::Error::other)?;
         startup::record(&format!(
-            "F8={f8} F9={f9} exclusion_warning={}",
+            "{}={f8} {}={f9} exclusion_warning={}",hotkeys::label(opts.hotkeys[0]),hotkeys::label(opts.hotkeys[1]),
             overlay::capture_warning()
         ));
         let shared = Arc::new(WorkerShared::default());
@@ -636,6 +660,8 @@ fn run_app(check_only: bool) -> io::Result<()> {
             settings_warning: false,
             health: diagnostics::Health::new(f8, f9),
         };
+        let mut boss = boss::Notice::default();
+        SetTimer(hwnd, boss::TIMER, 1000, None);
         SetTimer(hwnd, panel::HEALTH_TIMER, 2000, None);
         ui.config();
         startup::record("first draw");
@@ -667,32 +693,49 @@ fn run_app(check_only: bool) -> io::Result<()> {
                     ui.frame(e);
                     ui.draw()?;
                 }
+                if ui.opts.hide_boss || !ui.visible || !ui.event.window.can_track() {
+                    boss.hide();
+                }
                 match panel::next_message(&mut msg) {
                     0 => break,
                     -1 => return Err(io::Error::last_os_error()),
                     _ => {}
                 }
                 match msg.message {
+                    WM_TIMER if msg.hwnd == hwnd && msg.wParam == boss::TIMER => {
+                        if ui.visible && ui.open {
+                            ui.panel.tick_boss();
+                        }
+                        if ui.visible && !ui.opts.hide_boss {
+                            boss.tick(&ui.event.window);
+                        }
+                    }
                     WM_TIMER if msg.hwnd == hwnd && msg.wParam == panel::HEALTH_TIMER => {
                         ui.check_windows()?;
                     }
                     EVENT_FRAME if msg.hwnd == hwnd => {}
                     EVENT_ACTION if msg.hwnd == hwnd => {
+                        let capture = overlay::include_in_capture();
                         if !ui.action(msg.wParam as u16, msg.lParam)? {
                             break;
                         }
+                        if capture != overlay::include_in_capture() {
+                            boss.refresh_capture();
+                        }
                     }
                     EVENT_LAYOUT if msg.hwnd == hwnd => ui.draw()?,
-                    WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == 9 => {
+                    WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == ui.opts.hotkeys[1] as usize => {
                         ui.toggle_panel()?;
                     }
-                    WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == 8 => {
+                    WM_HOTKEY if msg.hwnd == hwnd && msg.wParam == ui.opts.hotkeys[0] as usize => {
                         ui.toggle_visible()?;
                     }
-                    WM_KEYDOWN if !ui.health.keys[1] && msg.wParam == VK_F9 as usize => {
+                    // A queued notification may belong to a key released while a popup was open.
+                    WM_HOTKEY if msg.hwnd == hwnd => {}
+                    WM_KEYDOWN if !ui.health.keys[1] && hotkeys::local(&msg,ui.opts.hotkeys[1]) => {
                         ui.toggle_panel()?;
                     }
-                    WM_KEYDOWN if !ui.health.keys[0] && msg.wParam == VK_F8 as usize => {
+                    WM_KEYDOWN if !ui.health.keys[0] && hotkeys::local(&msg,ui.opts.hotkeys[0]) => {
                         ui.toggle_visible()?;
                     }
 
@@ -707,12 +750,13 @@ fn run_app(check_only: bool) -> io::Result<()> {
         shared.stopping.store(true, Ordering::Relaxed);
         thread.thread().unpark();
         let _ = thread.join();
+        KillTimer(hwnd, boss::TIMER);
         KillTimer(hwnd, panel::HEALTH_TIMER);
         if ui.health.keys[0] {
-            UnregisterHotKey(hwnd, 8);
+            UnregisterHotKey(hwnd, ui.opts.hotkeys[0].into());
         }
         if ui.health.keys[1] {
-            UnregisterHotKey(hwnd, 9);
+            UnregisterHotKey(hwnd, ui.opts.hotkeys[1].into());
         }
         let layer = ui.layer;
         drop(ui);

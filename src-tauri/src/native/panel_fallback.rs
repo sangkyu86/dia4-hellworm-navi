@@ -21,6 +21,8 @@ pub struct Menu {
     pub pickers: bool,
     pub choice: usize,
     pub overview: bool,
+    pub keys: [u8; 2],
+    pub show_boss: bool,
     pub show_extra: bool,
     pub compatibility: bool,
     pub page: Page,
@@ -68,6 +70,8 @@ impl Menu {
             pickers: false,
             choice: 0,
             overview: false,
+            keys: super::hotkeys::DEFAULT,
+            show_boss: true,
             show_extra: true,
             compatibility: false,
             page: Page::Settings,
@@ -84,9 +88,9 @@ impl Menu {
         let h = match self.page {
             Page::Settings => {
                 if self.pickers {
-                    140
+                    204
                 } else {
-                    105
+                    169
                 }
             }
             Page::Routes => 50 + 32 * self.names.len().div_ceil(2) as i32,
@@ -121,8 +125,8 @@ impl Menu {
         match self.page {
             Page::Settings => {
                 add(
-                    rect(440, 5, 108, 28),
-                    "설정 닫기 (F9)",
+                    rect(396, 5, 152, 28),
+                    "설정 닫기",
                     panel::CLOSE,
                     0,
                     BG,
@@ -146,8 +150,26 @@ impl Menu {
                         TEXT,
                     );
                 }
+                let y = self.size().1 - 125;
                 add(
-                    rect(14, self.size().1 - 61, 185, 26),
+                    rect(14, y, 185, 26),
+                    "표시·숨김",
+                    panel::KEYS,
+                    0,
+                    FIELD,
+                    TEXT,
+                );
+                add(rect(207, y, 185, 26), "설정", panel::KEYS, 1, FIELD, TEXT);
+                add(
+                    rect(400, y, 148, 26),
+                    "단축키 초기화",
+                    panel::KEYS,
+                    2,
+                    BG,
+                    MUTED,
+                );
+                add(
+                    rect(14, self.size().1 - 93, 185, 26),
                     if self.show_extra {
                         "경로 외 지옥벌레 표시  켜짐"
                     } else {
@@ -159,7 +181,19 @@ impl Menu {
                     if self.show_extra { ACCENT } else { MUTED },
                 );
                 add(
-                    rect(207, self.size().1 - 61, 225, 26),
+                    rect(207, self.size().1 - 93, 341, 26),
+                    if self.show_boss {
+                        "☑ 월드보스 알림"
+                    } else {
+                        "☐ 월드보스 알림"
+                    },
+                    panel::BOSS,
+                    (!self.show_boss) as _,
+                    FIELD,
+                    if self.show_boss { ACCENT } else { MUTED },
+                );
+                add(
+                    rect(14, self.size().1 - 61, 250, 26),
                     if self.compatibility {
                         "호환성 모드 켜짐 (재시작 후 적용)"
                     } else {
@@ -281,6 +315,13 @@ impl Menu {
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 
+    fn hint_width(&self) -> i32 {
+        if self.keys[1] > 11 {
+            78
+        } else {
+            26
+        }
+    }
     pub fn measure_status(&mut self) {
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -300,7 +341,8 @@ impl Menu {
             );
             // Two 7px margins, a 10px gap and a small shortcut hint.
             self.status_width =
-                ((r.right * 96 + self.dpi as i32 - 1) / self.dpi as i32 + 24 + 22).min(440);
+                ((r.right * 96 + self.dpi as i32 - 1) / self.dpi as i32 + 24 + self.hint_width())
+                    .min(440);
             SelectObject(dc, previous);
             DeleteObject(font);
             DeleteDC(dc);
@@ -335,7 +377,7 @@ impl Menu {
         match self.page {
             Page::Settings => {
                 if self.open {
-                    label(rect(14, 2, w - 145, 30), &self.status, TEXT, DT_LEFT);
+                    label(rect(14, 2, w - 184, 30), &self.status, TEXT, DT_LEFT);
                     fill(rect(12, 37, w - 24, 1), 0x334155);
                     if self.pickers {
                         label(rect(14, 44, 44, 28), "순환로", MUTED, DT_LEFT);
@@ -343,13 +385,26 @@ impl Menu {
                     }
                     label(
                         rect(0, h - 30, w, 25),
-                        "배틀태그 : chl39#3379   ·   문의: sangkyu86@gmail.com",
+                        concat!(
+                            "배틀태그 : chl39#3379   ·   문의: sangkyu86@gmail.com   ·   v",
+                            env!("CARGO_PKG_VERSION")
+                        ),
                         MUTED,
                         DT_CENTER,
                     );
                 } else {
-                    label(rect(7, 0, w - 46, h), &self.status, TEXT, DT_LEFT);
-                    label(rect(w - 29, 0, 22, h), "F9", MUTED, DT_RIGHT);
+                    label(
+                        rect(7, 0, w - 24 - self.hint_width(), h),
+                        &self.status,
+                        TEXT,
+                        DT_LEFT,
+                    );
+                    label(
+                        rect(w - 7 - self.hint_width(), 0, self.hint_width(), h),
+                        &super::hotkeys::label(self.keys[1]),
+                        MUTED,
+                        DT_RIGHT,
+                    );
                 }
             }
             Page::Routes | Page::Modes => label(
@@ -385,7 +440,22 @@ impl Menu {
             } else {
                 fill(r, item.fill);
             }
-            label(r, item.label, item.color, DT_CENTER);
+            if item.id == panel::KEYS && item.value < 2 {
+                let text = format!(
+                    "{}   {} ▾",
+                    item.label,
+                    super::hotkeys::label(self.keys[item.value])
+                );
+                label(item.rect, &text, item.color, DT_CENTER);
+            } else if item.id == panel::CLOSE {
+                let text = format!("설정 닫기 ({})", super::hotkeys::label(self.keys[1]));
+                label(item.rect, &text, item.color, DT_CENTER);
+            } else if item.id == panel::BOSS {
+                let text = format!("{} ({} 남음)", item.label, super::boss::countdown());
+                label(r, &text, item.color, DT_CENTER);
+            } else {
+                label(r, item.label, item.color, DT_CENTER);
+            }
         }
         RestoreDC(dc, saved);
         DeleteObject(font);
@@ -402,6 +472,7 @@ mod tests {
         menu.open = true;
         for enabled in [true, false] {
             menu.compatibility = enabled;
+            menu.show_boss = enabled;
             for pickers in [true, false] {
                 menu.pickers = pickers;
                 let items = menu.items();
@@ -409,12 +480,27 @@ mod tests {
                     .iter()
                     .position(|item| item.id == panel::COMPAT)
                     .unwrap();
+                let keys: Vec<_> = items.iter().filter(|item| item.id == panel::KEYS).collect();
+                assert_eq!(keys.len(), 3);
+                for (slot, key) in keys.iter().enumerate() {
+                    assert_eq!(key.value, slot);
+                    assert!(key.rect.bottom <= items[i - 1].rect.top);
+                    assert!(key.rect.top >= if pickers { 72 } else { 38 });
+                }
+                assert_eq!(items[i - 1].id, panel::BOSS);
+                assert_eq!(items[i - 1].value, usize::from(!enabled));
                 let button = &items[i];
                 assert_eq!(button.value, usize::from(!enabled));
-                assert!(items[i - 1].rect.right <= button.rect.left);
+                let boss = &items[i - 1].rect;
+                assert!(items[i - 2].rect.right <= boss.left);
+                assert!(boss.bottom <= button.rect.top);
+                assert_eq!(
+                    menu.hit(((boss.top + 10) << 16 | 400) as isize),
+                    Some(i - 1)
+                );
                 assert!(button.rect.right <= items[i + 1].rect.left);
                 assert_eq!(
-                    menu.hit(((button.rect.top + 10) << 16 | 300) as isize),
+                    menu.hit(((button.rect.top + 10) << 16 | 100) as isize),
                     Some(i)
                 );
             }
